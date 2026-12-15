@@ -8,6 +8,7 @@ Isolated in ax-dsl-kernels/models/qwen36_35b_a3b/kernels/:
   across B requests + symmetric per-request paged_attention), and HW-safe MoE v2 (moe_v2_hw_safe).
 """
 
+import os
 import numpy as np
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
@@ -43,6 +44,8 @@ from kernels.flash_attn_fp8 import (
     _shared_kv_query_head_range,
     gather_rope_cos_sin,
     paged_attention,
+    batch_decode_split_kv_attention,
+    paged_flash_attention_split_kv,
     prepare_shared_projection_input,
     project_attention_output,
     project_component,
@@ -315,6 +318,7 @@ def flash_attn_batch_decode_impl(
     mrope_interleaved=True,
     partial_rotary_factor=0.25,
     attn_output_gate=True,
+    block_tag="",
 ):
     """Multi-request 1-token-per-request FP8 split-KV GQA with shared NVFP4 projections."""
     core_id = ax.program_id(0)
@@ -448,55 +452,78 @@ def flash_attn_batch_decode_impl(
     rope_impl(normalized_q, rope_cos, rope_sin, r=q, rotary_dim=rotary_dim, banks=banks)
 
     # Stage 2: Symmetric per-request 1-token FP8 Paged Attention (before writing new K/V!).
-    attn_all = ax.dsl.zeros((query_len, q_heads_per_core, head_dim), dtype=x.dtype)
     zero = ax.dsl.zeros((1,), dtype=ax.int32)
     one = ax.dsl.full((1,), dtype=ax.int32, fill_value=1)
+    use_split_kv = shared_kv_projection and os.environ.get("AX_BDEC_SPLIT_KV", "1") != "0"
 
-    def attn_req_body(req_idx, out_buf, q_t, k_t, v_t, indptr_t, indices_t, vlen_t):
-        p_start_raw = gather_rows(indptr_t, req_idx, dim=0)
-        p_end = gather_rows(indptr_t, ax.dsl.add(req_idx, one, output_dtype=ax.int32), dim=0)
-        p_count = ax.dsl.sub(p_end, p_start_raw, output_dtype=ax.int32)
-        p_start = ax.dsl.create_tensor((1,), dtype=ax.int32)
-        ax.dsl.move(x=p_start_raw, r=p_start)
-        vlen_r = gather_rows(vlen_t, req_idx, dim=0)
-
-        qr = ax.dsl.index_select(q_t, req_idx, dim=0).reshape(q_heads_per_core, head_dim)
-        kr = ax.dsl.index_select(k_t, req_idx, dim=0).reshape(kv_heads_per_core, head_dim)
-        vr = ax.dsl.index_select(v_t, req_idx, dim=0).reshape(kv_heads_per_core, head_dim)
-        req_out = ax.dsl.create_tensor((1, q_heads_per_core, head_dim), dtype=x.dtype)
-        paged_attention(
-            qr,
+    if use_split_kv:
+        # Batch-Hoisted Core-Pair Split-KV: zero pub/sub barriers inside req_stop loop
+        # (cuts cross-core barriers from 320 -> 20 across 10 layers while halving KV DDR reads!).
+        attn_all = batch_decode_split_kv_attention(
+            q,
+            k,
+            v,
             paged_kv_cache,
-            indices_t,
-            p_start,
-            p_count,
-            kr,
-            vr,
-            req_out,
-            _KV_PAGE_SIZE,
+            indptr_ocm,
+            indices_ocm,
+            vlen_ocm,
+            req_stop,
             kv_head_start,
-            ax.fp32,
-            vlen_r,
+            core_id=core_id,
+            core_count=core_count,
+            pair_rank=pair_rank,
+            cores_per_kv=core_count // kv_head_count,
             banks=banks,
+            block_tag=block_tag,
         )
-        select_scatter_add(req_out, req_idx, dim=0, r=out_buf)
-        return (out_buf, q_t, k_t, v_t, indptr_t, indices_t, vlen_t)
+    else:
+        attn_all = ax.dsl.zeros((query_len, q_heads_per_core, head_dim), dtype=x.dtype)
 
-    (attn_all, *_) = ax.dsl.range(
-        ax.dsl.zeros((1,), dtype=ax.int32),
-        zero,
-        req_stop,
-        one,
-        attn_req_body,
-        attn_all,
-        q,
-        k,
-        v,
-        indptr_ocm,
-        indices_ocm,
-        vlen_ocm,
-        unroll_factor=1,
-    )
+        def attn_req_body(req_idx, out_buf, q_t, k_t, v_t, indptr_t, indices_t, vlen_t):
+            p_start_raw = gather_rows(indptr_t, req_idx, dim=0)
+            p_end = gather_rows(indptr_t, ax.dsl.add(req_idx, one, output_dtype=ax.int32), dim=0)
+            p_count = ax.dsl.sub(p_end, p_start_raw, output_dtype=ax.int32)
+            p_start = ax.dsl.create_tensor((1,), dtype=ax.int32)
+            ax.dsl.move(x=p_start_raw, r=p_start)
+            vlen_r = gather_rows(vlen_t, req_idx, dim=0)
+
+            qr = ax.dsl.index_select(q_t, req_idx, dim=0).reshape(q_heads_per_core, head_dim)
+            kr = ax.dsl.index_select(k_t, req_idx, dim=0).reshape(kv_heads_per_core, head_dim)
+            vr = ax.dsl.index_select(v_t, req_idx, dim=0).reshape(kv_heads_per_core, head_dim)
+            req_out = ax.dsl.create_tensor((1, q_heads_per_core, head_dim), dtype=x.dtype)
+            paged_attention(
+                qr,
+                paged_kv_cache,
+                indices_t,
+                p_start,
+                p_count,
+                kr,
+                vr,
+                req_out,
+                _KV_PAGE_SIZE,
+                kv_head_start,
+                ax.fp32,
+                vlen_r,
+                banks=banks,
+            )
+            select_scatter_add(req_out, req_idx, dim=0, r=out_buf)
+            return (out_buf, q_t, k_t, v_t, indptr_t, indices_t, vlen_t)
+
+        (attn_all, *_) = ax.dsl.range(
+            ax.dsl.zeros((1,), dtype=ax.int32),
+            zero,
+            req_stop,
+            one,
+            attn_req_body,
+            attn_all,
+            q,
+            k,
+            v,
+            indptr_ocm,
+            indices_ocm,
+            vlen_ocm,
+            unroll_factor=1,
+        )
 
     # Store all request_count new K/V tokens AFTER reading history (zero write-read hazard!).
     if not shared_kv_projection or pair_rank == 0:
@@ -642,7 +669,7 @@ def batch_decode_qwen36_blocks(
     stages = block_stages(layout, banks)
     blocks = stages[0][2]["input_norm_w"].shape[0]
 
-    def block_body(block, kv_override=None):
+    def block_body(block, kv_override=None, block_tag=""):
         for phase, stage in enumerate(stages):
             (kv, attn, mlp), layer_banks = block_layer(stage, block, input_banks)
             if phase < 3:
@@ -673,6 +700,7 @@ def batch_decode_qwen36_blocks(
                     output=output.reshape(1, rows, hidden_size),
                     banks=layer_banks,
                     mrope_section=mrope_section,
+                    block_tag=block_tag,
                 )
             axd.pub(output)
             axd.sub(output)
@@ -699,7 +727,7 @@ def batch_decode_qwen36_blocks(
     if len(b3_kvs) > 0:
         assert len(b3_kvs) == blocks, f"Expected {blocks} split b3_kv tensors, got {len(b3_kvs)}"
         for bi in range(blocks):
-            block_body(ax.dsl.full((1,), ax.int32, bi), kv_override=b3_kvs[bi])
+            block_body(ax.dsl.full((1,), ax.int32, bi), kv_override=b3_kvs[bi], block_tag=f"_b{bi}")
     else:
         zero = ax.dsl.zeros((1,), ax.int32)
         one = ax.dsl.full((1,), ax.int32, 1)
