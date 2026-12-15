@@ -66,9 +66,14 @@ def main():
             slot_kw[f"du{s}"] = torch.empty((GDN_L, T, VH, VD), dtype=u_dt)
             slot_kw[f"dk{s}"] = torch.empty((GDN_L, T, VH, KD), dtype=torch.bfloat16)
             slot_kw[f"dg{s}"] = torch.empty((GDN_L, T, VH), dtype=torch.float32)
-            slot_kw[f"cqsnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
-            slot_kw[f"cksnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
-            slot_kw[f"cvsnap{s}"] = torch.empty((GDN_L, T, 3, VH * VD), dtype=torch.bfloat16)
+            if os.environ.get("AX_VERIFY_SNAP_CONTIG", "1") != "0":
+                slot_kw[f"cqsnap{s}"] = torch.empty((GDN_L, T + 2, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cksnap{s}"] = torch.empty((GDN_L, T + 2, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cvsnap{s}"] = torch.empty((GDN_L, T + 2, VH * VD), dtype=torch.bfloat16)
+            else:
+                slot_kw[f"cqsnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cksnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cvsnap{s}"] = torch.empty((GDN_L, T, 3, VH * VD), dtype=torch.bfloat16)
             slot_kw[f"dflash_taps{s}"] = torch.zeros((9, T, H), dtype=torch.bfloat16)
         extra = dict(valid_tokens=torch.tensor([ROWS], dtype=torch.int32)) if S == 4 else {}
         if is_full:

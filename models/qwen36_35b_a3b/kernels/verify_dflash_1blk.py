@@ -59,9 +59,18 @@ def _verify_conv1d_silu_ocm(projected, weight, state_ocm, conv_snap_out, conv_si
         layout="NLC",
         output_dtype=projected.dtype,
     )
-    for t in range(seq_len):
-        snap_t = conv_input[:, t + 1 : t + 1 + state_len, :].reshape(state_len, channels)
-        store_tile(snap_t, r=conv_snap_out[t : t + 1].reshape(state_len, channels), banks=banks)
+    if len(conv_snap_out.shape) == 2:
+        # Compact [T + state_len - 1, C] Conv1D snapshot: 1 contiguous store of 10 rows
+        # instead of 8 separate stores of 3 rows (2.4x less DDR traffic, 8x fewer store ops!).
+        store_tile(
+            conv_input[:, 1:, :].reshape(seq_len + state_len - 1, channels),
+            r=conv_snap_out,
+            banks=banks,
+        )
+    else:
+        for t in range(seq_len):
+            snap_t = conv_input[:, t + 1 : t + 1 + state_len, :].reshape(state_len, channels)
+            store_tile(snap_t, r=conv_snap_out[t : t + 1].reshape(state_len, channels), banks=banks)
     return ax.dsl.silu(conv_value, output_dtype=projected.dtype)
 
 
@@ -213,20 +222,34 @@ def gdn_verify_1blk_impl(
         ck_out = ck_b[0:1].reshape(*ck_b.shape[1:])
         cv_out = cv_b[0:1].reshape(*cv_b.shape[1:])
 
-        cq_slice = cq_out[:, :, slice_key]
-        ck_slice = ck_out[:, :, slice_key]
-        cv_slice = cv_out[:, :, slice_value]
+        snap_contig = len(cq_out.shape) == 2
+        cq_slice = cq_out[:, slice_key] if snap_contig else cq_out[:, :, slice_key]
+        ck_slice = ck_out[:, slice_key] if snap_contig else ck_out[:, :, slice_key]
+        cv_slice = cv_out[:, slice_value] if snap_contig else cv_out[:, :, slice_value]
 
         # In-kernel Conv1D state restore: when nprev_s > 0, replace conv state with previous step snap[nprev_s - 1]
         # right in OCM and persist into SLOT_ST[1..3] (eliminates CPU slot_restore_conv!).
         q_cst = load_tile(req_attn["q_conv_state_in"][:, :, slice_key], banks=req_banks)
         k_cst = load_tile(req_attn["k_conv_state_in"][:, :, slice_key], banks=req_banks)
         v_cst = load_tile(req_attn["v_conv_state_in"][:, :, slice_value], banks=req_banks)
+        conv_offsets = ax.dsl.from_numpy(np.arange(conv_size - 1, dtype=np.int32)) if snap_contig else None
 
         def _restore_conv(_, qc, kc, vc):
-            rq = load_tile(cq_slice, index=prev_row, banks=req_banks).reshape(1, conv_size - 1, local_key_width)
-            rk = load_tile(ck_slice, index=prev_row, banks=req_banks).reshape(1, conv_size - 1, local_key_width)
-            rv = load_tile(cv_slice, index=prev_row, banks=req_banks).reshape(1, conv_size - 1, local_value_width)
+            if snap_contig:
+                idx3 = ax.dsl.add(prev_row, conv_offsets, output_dtype=ax.int32)
+                rq = ax.dsl.index_select(load_tile(cq_slice, banks=req_banks), idx3, dim=0).reshape(
+                    1, conv_size - 1, local_key_width
+                )
+                rk = ax.dsl.index_select(load_tile(ck_slice, banks=req_banks), idx3, dim=0).reshape(
+                    1, conv_size - 1, local_key_width
+                )
+                rv = ax.dsl.index_select(load_tile(cv_slice, banks=req_banks), idx3, dim=0).reshape(
+                    1, conv_size - 1, local_value_width
+                )
+            else:
+                rq = load_tile(cq_slice, index=prev_row, banks=req_banks).reshape(1, conv_size - 1, local_key_width)
+                rk = load_tile(ck_slice, index=prev_row, banks=req_banks).reshape(1, conv_size - 1, local_key_width)
+                rv = load_tile(cv_slice, index=prev_row, banks=req_banks).reshape(1, conv_size - 1, local_value_width)
             store_tile(rq, r=req_attn["q_conv_state_in"][:, :, slice_key], banks=req_banks)
             store_tile(rk, r=req_attn["k_conv_state_in"][:, :, slice_key], banks=req_banks)
             store_tile(rv, r=req_attn["v_conv_state_in"][:, :, slice_value], banks=req_banks)
