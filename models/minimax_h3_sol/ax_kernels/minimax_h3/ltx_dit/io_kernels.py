@@ -23,6 +23,7 @@ import axnn.dsl as ax
 
 from ..common import _require_bf16
 from ..lora_common import Bf16LoRAWeight
+from ..lora_common import hoist_ocm_lora_bf16
 from ..lora_common import ocm_add_lora_bf16
 from ..lora_common import validate_bf16_lora_weight
 from ..norm3d_common import _check_same_device
@@ -60,6 +61,16 @@ def ltx_patchify_proj_kernel(x, weight, bias, output, row_tile, lora_a=None, lor
     w_shard = weight[d0:d1, :]
     b_ocm = ax.dsl.load(bias[d0:d1])
     lora_s = None if lora_scale is None else ax.dsl.load(lora_scale)
+    lora_hoisted = hoist_ocm_lora_bf16(
+        lora_a,
+        lora_b,
+        lora_s,
+        oc_slice=slice(d0, d1),
+        core_id=core_id,
+        core_num=core_num,
+        use_shocm=True,
+        tag="pat_lora",
+    )
     full_tiles, tail_rows = divmod(tokens, row_tile)
 
     if full_tiles > 0:
@@ -84,6 +95,7 @@ def ltx_patchify_proj_kernel(x, weight, bias, output, row_tile, lora_a=None, lor
                     core_num=core_num,
                     use_shocm=True,
                     in_range_loop=True,
+                    hoisted=lora_hoisted,
                     tag="pat_lora_loop",
                 )
             y = ax.dsl.add(y, b_ocm, output_dtype=ax.bf16)
@@ -109,6 +121,7 @@ def ltx_patchify_proj_kernel(x, weight, bias, output, row_tile, lora_a=None, lor
                 core_num=core_num,
                 use_shocm=True,
                 in_range_loop=False,
+                hoisted=lora_hoisted,
                 tag="pat_lora_tail",
             )
         y = ax.dsl.add(y, b_ocm, output_dtype=ax.bf16)
@@ -162,6 +175,16 @@ def ltx_final_layer_kernel(
     w_shard = proj_weight[c0:c1, :]
     b_ocm = ax.dsl.load(proj_bias[c0:c1])
     lora_s = None if lora_scale is None else ax.dsl.load(lora_scale)
+    lora_hoisted = hoist_ocm_lora_bf16(
+        lora_a,
+        lora_b,
+        lora_s,
+        oc_slice=slice(c0, c1),
+        core_id=core_id,
+        core_num=core_num,
+        use_shocm=True,
+        tag="fin_lora",
+    )
 
     scale_const = None if per_token_mod else ax.dsl.load(scale)
     shift_const = None if per_token_mod else ax.dsl.load(shift)
@@ -184,6 +207,7 @@ def ltx_final_layer_kernel(
                 core_num=core_num,
                 use_shocm=True,
                 in_range_loop=in_range_loop,
+                hoisted=lora_hoisted,
                 tag="fin_lora_loop" if in_range_loop else "fin_lora_tail",
             )
         vel = ax.dsl.add(vel, b_ocm, output_dtype=ax.bf16)

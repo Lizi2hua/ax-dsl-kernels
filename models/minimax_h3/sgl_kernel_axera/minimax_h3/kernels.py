@@ -18,12 +18,15 @@ import torch
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
 from sgl_kernel_axera.runtime import ensure_brun_session
+from .projection import FP8_BLOCK_SIZE
 from .projection import WEIGHT_IC_LOAD_TILE
 from .projection import accumulate_lora_up as _accumulate_lora_up
+from .projection import is_fp8_projection_weight as _is_fp8_projection_weight
 from .projection import is_nvfp4_weight as _is_nvfp4_weight
 from .projection import nvfp4_storage_factor as _nvfp4_storage_factor
 from .projection import project_lora_down as _project_lora_down
 from .projection import project_runtime_weight as _project
+from .projection import projection_scale_rows as _projection_scale_rows
 from .projection import (
     validate_runtime_lora_pair as _validate_runtime_lora_pair,
 )
@@ -44,6 +47,7 @@ from .dense_attn_kernel import (
     QUERY_STATE_TILE,
     QUERY_TILE,
     RMS_EPS,
+    _apply_rope_embeddings,
     _attention_group_tile,
     _combined_indices_tile,
     _core_qkv_views,
@@ -57,6 +61,7 @@ from .dense_attn_kernel import (
     _project_attention_output,
     _project_qkv_tile,
     _local_qkv_layout,
+    _rope_embeddings,
     _scalar_i32,
     _scalar_u32,
     _scatter_rows,
@@ -836,6 +841,163 @@ def minimax_h3_dit_stream_adaln_kernel(
     return adaln_workspace
 
 
+QKV_M512_FP8_IC_TILE = 768
+QKV_M512_LORA_RANK_TILE = 128
+QKV_M512_LORA_IC_TILE = 512
+
+
+def _project_fp8_ic_wave(x, weight, weight_scale, *, ic_tile: int):
+    """Project one 128-row FP8 head weight with streaming IC waves."""
+    rows = x.shape[0]
+    oc, ic = weight.shape
+    scale_out_blk = oc // weight_scale.shape[0]
+    result = ax.dsl.create_tensor((rows, oc), dtype=x.dtype)
+    for k0 in range(0, ic, ic_tile):
+        k1 = min(k0 + ic_tile, ic)
+        w_tile = ax.dsl.create_tensor((oc, k1 - k0), dtype=weight.dtype, name=f"qkv512_w_ic{k0}")
+        ax.dsl.load(weight[:, k0:k1], r=w_tile)
+        s_tile = ax.dsl.load(weight_scale[0 : oc // scale_out_blk, k0 // FP8_BLOCK_SIZE : k1 // FP8_BLOCK_SIZE])
+        ax.dsl.matmul(
+            x[:, k0:k1],
+            w_tile,
+            transposed=True,
+            output_dtype=x.dtype,
+            output_add_assign=(k0 > 0),
+            w_scale=s_tile,
+            w_scale2=1.0,
+            r=result,
+        )
+    return result
+
+
+def _shocm_modulate_norm_tile(
+    *,
+    x_local,
+    norm_weight_local,
+    shift,
+    scale,
+    parameter_indices,
+    normed_shared,
+    hidden_slice: slice,
+    hidden_size: int,
+    core_id: int,
+    core_num: int,
+    tag: str,
+):
+    """Apply distributed 4-core RMSNorm + AdaLN modulation into ``normed_shared``."""
+    rows, local_hidden = x_local.shape
+    sq_local = None
+    for c0 in range(0, local_hidden, HIDDEN_CHANNEL_TILE):
+        c1 = min(c0 + HIDDEN_CHANNEL_TILE, local_hidden)
+        xc = x_local[:, c0:c1]
+        sq = ax.dsl.mul(xc, xc, output_dtype=ax.fp32)
+        part = ax.dsl.sum(sq, dim=-1, keepdim=True, output_dtype=ax.fp32)
+        sq_local = part if sq_local is None else ax.dsl.add(sq_local, part, output_dtype=ax.fp32)
+
+    if core_num > 1:
+        sq_shared = ax.dsl.create_tensor(
+            (core_num, rows, 1),
+            ax.fp32,
+            ax.MemoryType.SHARED_OCM,
+            name=f"{tag}_sq",
+        )
+        ax.dsl.move(sq_local, r=sq_shared[core_id : core_id + 1].reshape(rows, 1))
+        _publish_for_readers(sq_shared, core_num)
+        sq_sum = sq_shared[0:1].reshape(rows, 1)
+        for owner in range(1, core_num):
+            sq_sum = ax.dsl.add(sq_sum, sq_shared[owner : owner + 1].reshape(rows, 1), output_dtype=ax.fp32)
+    else:
+        sq_sum = sq_local
+
+    inv_h = ax.dsl.full((1,), dtype=ax.fp32, fill_value=1.0 / float(hidden_size))
+    eps_t = ax.dsl.full((1,), dtype=ax.fp32, fill_value=float(RMS_EPS))
+    denom = ax.dsl.sqrt(
+        ax.dsl.add(ax.dsl.mul(sq_sum, inv_h, output_dtype=ax.fp32), eps_t, output_dtype=ax.fp32),
+        output_dtype=ax.fp32,
+    )
+
+    one = ax.dsl.full((1,), dtype=x_local.dtype, fill_value=1.0)
+    h0 = hidden_slice.start
+    for c0 in range(0, local_hidden, HIDDEN_CHANNEL_TILE):
+        c1 = min(c0 + HIDDEN_CHANNEL_TILE, local_hidden)
+        global_ch = slice(h0 + c0, h0 + c1)
+        normalized = ax.dsl.div(x_local[:, c0:c1], denom, output_dtype=x_local.dtype)
+        weighted = ax.dsl.mul(normalized, norm_weight_local[c0:c1], output_dtype=x_local.dtype)
+        scale_tile = ax.dsl.index_select(scale[:, global_ch], parameter_indices, dim=0)
+        scale_factor = ax.dsl.add(scale_tile, one, output_dtype=x_local.dtype)
+        scaled = ax.dsl.mul(weighted, scale_factor, output_dtype=x_local.dtype)
+        shift_tile = ax.dsl.index_select(shift[:, global_ch], parameter_indices, dim=0)
+        ax.dsl.add(scaled, shift_tile, output_dtype=x_local.dtype, r=normed_shared[:, global_ch])
+
+
+def _shocm_project_lora_h_chunks(
+    x_shared,
+    lora_a_ddr,
+    *,
+    core_id: int,
+    core_num: int,
+    tag: str,
+):
+    """Precompute ``x_shared @ A^T`` in bounded ``QKV_M512_LORA_RANK_TILE`` chunks.
+
+    Shards ``IC`` across ``core_num`` cores and reduces each ``[rows, r_len]`` chunk via
+    temporary ``SHARED_OCM`` (0.50 MiB for 4x512x128 BF16, keeping total SHOCM <= 5.75 MiB),
+    returning private-OCM ``(r0, r1, h_chunk)`` tuples reused across all Q/K/V heads.
+    """
+    rows, in_features = x_shared.shape
+    rank = lora_a_ddr.shape[0]
+    x_shocm_bytes = rows * in_features * 2
+    max_chunk_shocm = core_num * rows * min(rank, QKV_M512_LORA_RANK_TILE) * 2
+    use_ic_shocm = bool(
+        core_num > 1 and in_features % core_num == 0 and (x_shocm_bytes + max_chunk_shocm) <= 6 * 1024 * 1024
+    )
+    chunks = []
+    for r0 in range(0, rank, QKV_M512_LORA_RANK_TILE):
+        r1 = min(r0 + QKV_M512_LORA_RANK_TILE, rank)
+        r_len = r1 - r0
+        if use_ic_shocm:
+            ic_pc = in_features // core_num
+            ic0 = core_id * ic_pc
+            ic1 = ic0 + ic_pc
+            h_shocm = ax.dsl.create_tensor(
+                (core_num, rows, r_len),
+                x_shared.dtype,
+                ax.MemoryType.SHARED_OCM,
+                name=f"{tag}_r{r0}_sh",
+            )
+            my_view = h_shocm[core_id : core_id + 1].reshape(rows, r_len)
+            for k0 in range(0, ic_pc, QKV_M512_LORA_IC_TILE):
+                k1 = min(k0 + QKV_M512_LORA_IC_TILE, ic_pc)
+                a_tile = ax.dsl.create_tensor(
+                    (r_len, k1 - k0),
+                    dtype=lora_a_ddr.dtype,
+                    name=f"{tag}_r{r0}_ic{k0}",
+                )
+                ax.dsl.load(lora_a_ddr[r0:r1, ic0 + k0 : ic0 + k1], r=a_tile)
+                ax.dsl.matmul(
+                    x_shared[:, ic0 + k0 : ic0 + k1],
+                    a_tile,
+                    transposed=True,
+                    output_dtype=x_shared.dtype,
+                    output_add_assign=(k0 > 0),
+                    r=my_view,
+                )
+            _publish_for_readers(h_shocm, core_num)
+            acc = ax.dsl.add(
+                h_shocm[0:1].reshape(rows, r_len),
+                h_shocm[1:2].reshape(rows, r_len),
+                output_dtype=ax.fp32,
+            )
+            for owner in range(2, core_num):
+                out_dt = x_shared.dtype if owner == core_num - 1 else ax.fp32
+                acc = ax.dsl.add(acc, h_shocm[owner : owner + 1].reshape(rows, r_len), output_dtype=out_dt)
+            h_chunk = acc if core_num > 2 else ax.dsl.cast(acc, dtype=x_shared.dtype)
+        else:
+            h_chunk = _project_lora_down(x_shared, lora_a_ddr[r0:r1, :], f"{tag}_r{r0}")
+        chunks.append((r0, r1, h_chunk))
+    return chunks
+
+
 @ax.builder(
     run_mode=ax.RunMode(os.environ.get("RUN_MODE", "CRUN")),
     dump_path=os.environ.get("MINIMAX_H3_STREAM_QKV_DUMP_PATH", "/tmp/minimax_h3_stream_qkv"),
@@ -868,8 +1030,7 @@ def minimax_h3_dit_stream_qkv_kernel(
     The K/V outputs are the whole per-segment workspaces.  ``chunk_offset`` is a
     runtime row offset, so every chunk writes its own window and the compiled
     model never depends on the request token count.  A turbo-LoRA bypass pair
-    joins every K/V/Q projection wave post-dequant inside
-    ``_project_qkv_tile``.
+    joins every K/V/Q projection wave post-dequant.
     """
     qkv_lora = None if qkv_lora_a is None else (qkv_lora_a, qkv_lora_b)
     core_id = ax.program_id(0)
@@ -893,10 +1054,8 @@ def minimax_h3_dit_stream_qkv_kernel(
         workspace_heads,
         HEAD_DIM,
     )
-    norm1 = ax.dsl.load(norm1_weight)
     q_norm = ax.dsl.load(q_norm_weight)
     k_norm = ax.dsl.load(k_norm_weight)
-    staged_qkv_scale2 = None if qkv_scale2 is None else ax.dsl.load(qkv_scale2)
 
     assert q_workspace.shape == (
         core_num,
@@ -908,6 +1067,124 @@ def minimax_h3_dit_stream_qkv_kernel(
     assert k_workspace.shape[:2] == (core_num, workspace_heads)
     assert k_workspace.shape[3] == HEAD_DIM
     assert kv_rows >= token_count
+
+    # Single-pass M=512 SHOCM FP8 fast path: halves QKV weight & LoRA reads across 512 tokens,
+    # distributes RMSNorm+AdaLN across 4 cores in SHARED_OCM (5.25 MiB <= 6 MiB), precomputes
+    # LoRA hidden chunks once across all Q/K/V heads, and schedules K -> Q -> V-last at ic_tile=768.
+    use_fast_m512 = bool(
+        core_num > 1
+        and hidden_size % core_num == 0
+        and token_count * hidden_size * 2 <= 6 * 1024 * 1024
+        and qkv_scale is not None
+        and qkv_scale2 is None
+        and _is_fp8_projection_weight(qkv_weight, qkv_scale)
+    )
+    if use_fast_m512:
+        norm1_per_core = hidden_size // core_num
+        hidden_slice = slice(core_id * norm1_per_core, (core_id + 1) * norm1_per_core)
+        norm1_local = ax.dsl.load(norm1_weight[hidden_slice])
+        normed_shared = ax.dsl.create_tensor(
+            (token_count, hidden_size),
+            x.dtype,
+            ax.MemoryType.SHARED_OCM,
+            name="qkv512_normed",
+        )
+        x_local = ax.dsl.load(x[:, hidden_slice])
+        param_idx = _combined_indices_tile(combined_indices, None, 0, token_count)
+        _shocm_modulate_norm_tile(
+            x_local=x_local,
+            norm_weight_local=norm1_local,
+            shift=shift_msa,
+            scale=scale_msa,
+            parameter_indices=param_idx,
+            normed_shared=normed_shared,
+            hidden_slice=hidden_slice,
+            hidden_size=hidden_size,
+            core_id=core_id,
+            core_num=core_num,
+            tag="qkv512",
+        )
+        _publish_for_readers(normed_shared, core_num)
+
+        h_chunks = (
+            _shocm_project_lora_h_chunks(
+                normed_shared,
+                qkv_lora_a,
+                core_id=core_id,
+                core_num=core_num,
+                tag="qkv512_lora_h",
+            )
+            if qkv_lora_a is not None
+            else None
+        )
+
+        pos_tile = _padded_scalar_tile(position_ids, None, 0, token_count) if use_rope else None
+        rope_emb = _rope_embeddings(rope_cache, pos_tile) if use_rope else None
+        store_indices = _token_indices(chunk_offset, token_count, "qkv512_store_idx")
+        scale_tensor = ax.dsl.full((1,), dtype=x.dtype, fill_value=HEAD_DIM**-0.5)
+
+        # 1. K heads (ic_tile=768, w=1)
+        for h in range(local_heads):
+            w_rows = slice(k_rows.start + h * HEAD_DIM, k_rows.start + (h + 1) * HEAD_DIM)
+            k_fc = _project_fp8_ic_wave(
+                normed_shared,
+                qkv_weight[w_rows, :],
+                _projection_scale_rows(qkv_weight, qkv_scale, w_rows),
+                ic_tile=QKV_M512_FP8_IC_TILE,
+            )
+            if h_chunks is not None:
+                for r0, r1, h_chunk in h_chunks:
+                    _accumulate_lora_up(k_fc, h_chunk, qkv_lora_b[w_rows, r0:r1], f"qkv512_k{h}_r{r0}")
+            k_h = _ocm_rmsnorm(k_fc.reshape(token_count, 1, HEAD_DIM), k_norm)
+            if rope_emb is not None:
+                k_h = _apply_rope_embeddings(k_h, *rope_emb)
+            _scatter_rows(
+                core_k[h : h + 1, :, :].reshape(core_k.shape[1], HEAD_DIM),
+                store_indices,
+                k_h.reshape(token_count, HEAD_DIM),
+            )
+
+        # 2. Q heads
+        q_heads = ax.dsl.create_tensor((token_count, local_heads, HEAD_DIM), dtype=x.dtype)
+        for h in range(local_heads):
+            w_rows = slice(q_rows.start + h * HEAD_DIM, q_rows.start + (h + 1) * HEAD_DIM)
+            q_fc = _project_fp8_ic_wave(
+                normed_shared,
+                qkv_weight[w_rows, :],
+                _projection_scale_rows(qkv_weight, qkv_scale, w_rows),
+                ic_tile=QKV_M512_FP8_IC_TILE,
+            )
+            if h_chunks is not None:
+                for r0, r1, h_chunk in h_chunks:
+                    _accumulate_lora_up(q_fc, h_chunk, qkv_lora_b[w_rows, r0:r1], f"qkv512_q{h}_r{r0}")
+            q_h = _ocm_rmsnorm(q_fc.reshape(token_count, 1, HEAD_DIM), q_norm)
+            if rope_emb is not None:
+                q_h = _apply_rope_embeddings(q_h, *rope_emb)
+            ax.dsl.mul(q_h, scale_tensor, output_dtype=x.dtype, r=q_heads[:, h : h + 1, :])
+        ax.dsl.store(r=core_q, x=q_heads)
+
+        # 3. V heads last (overlaps V scatter store with tail)
+        for h in range(local_heads):
+            w_rows = slice(v_rows.start + h * HEAD_DIM, v_rows.start + (h + 1) * HEAD_DIM)
+            v_fc = _project_fp8_ic_wave(
+                normed_shared,
+                qkv_weight[w_rows, :],
+                _projection_scale_rows(qkv_weight, qkv_scale, w_rows),
+                ic_tile=QKV_M512_FP8_IC_TILE,
+            )
+            if h_chunks is not None:
+                for r0, r1, h_chunk in h_chunks:
+                    _accumulate_lora_up(v_fc, h_chunk, qkv_lora_b[w_rows, r0:r1], f"qkv512_v{h}_r{r0}")
+            _scatter_rows(
+                core_v[h : h + 1, :, :].reshape(core_v.shape[1], HEAD_DIM),
+                store_indices,
+                v_fc.reshape(token_count, HEAD_DIM),
+            )
+
+        return q_workspace, k_workspace, v_workspace
+
+    norm1 = ax.dsl.load(norm1_weight)
+    staged_qkv_scale2 = None if qkv_scale2 is None else ax.dsl.load(qkv_scale2)
 
     for tile_start in range(0, token_count, BLOCK_TILE):
         tile_end = min(tile_start + BLOCK_TILE, token_count)
@@ -1422,7 +1699,11 @@ def minimax_h3_embedding_kernel(
         """Project one modality in bounded row tiles on each hidden shard."""
 
         dest_base = ax.dsl.cast(
-            ax.dsl.index_select(destination_bases, _scalar_i32(modality_index, f"{name}_dest_index"), dim=0),
+            ax.dsl.index_select(
+                destination_bases,
+                _scalar_i32(modality_index, f"{name}_dest_index"),
+                dim=0,
+            ),
             dtype=ax.uint32,
         )
 
@@ -1807,6 +2088,9 @@ class MinimaxH3DitStreamContext:
     stream_bounds: tuple[int, ...]
     kv_chunks: int
     use_rope: bool
+    unit_lora_scale: torch.Tensor | None = None
+    tail_valid_len: int = 0
+    tail_rope_valid_len: int = 0
 
 
 def _validate_dit_stream_context(
@@ -1868,7 +2152,16 @@ def _init_dit_stream_context(
     device = x.device
     if kv_chunks <= 0:
         raise ValueError(f"kv_chunks must be positive, got {kv_chunks}")
-    output = torch.empty_like(x)
+    from .arena import h3_activation_arena
+
+    act_arena = h3_activation_arena() if device.type == "axera" else None
+
+    def _ws_empty(shape, dtype):
+        if act_arena is not None:
+            return act_arena.alloc_tensor(shape, dtype)
+        return torch.empty(shape, dtype=dtype, device=device)
+
+    output = _ws_empty(x.shape, x.dtype)
     # The returned intermediates are never read by a streaming kernel; the
     # run only copies per-chunk scratch into them for the caller.  Allocate
     # them only on request, and leave unstreamed padding rows undefined: the
@@ -1898,45 +2191,53 @@ def _init_dit_stream_context(
     # advanced-indexing kernel (the device copy_ it lowers to only supports
     # int32/fp16/bf16/int8/uint8), so this one-shot gather runs on the host
     # and uploads the result once per request context.
-    rope_rows = (
-        cos_sin_cache.detach().cpu()[rope_positions.detach().cpu()].to(cos_sin_cache.device) if use_rope else None
-    )
+    if use_rope:
+        rope_host = cos_sin_cache.detach().cpu()[rope_positions.detach().cpu()]
+        if act_arena is not None:
+            rope_rows = act_arena.alloc_tensor(rope_host.shape, rope_host.dtype)
+            rope_rows.copy_(rope_host)
+        else:
+            rope_rows = rope_host.to(cos_sin_cache.device)
+    else:
+        rope_rows = None
     # One K/V workspace and one set of attention/MLP scratch buffers per
     # block, reused across segments and query chunks. Every element these
     # kernels later read is written first, so none of them needs zero fill.
-    k_workspace = torch.empty(
+    k_workspace = _ws_empty(
         (
             core_num,
             workspace_heads,
             kv_chunks * QUERY_GROUP_TILE,
             HEAD_DIM,
         ),
-        dtype=x.dtype,
-        device=device,
+        x.dtype,
     )
-    v_workspace = torch.empty_like(k_workspace)
-    chunk_attention_workspace = torch.empty(
+    v_workspace = _ws_empty(k_workspace.shape, k_workspace.dtype)
+    chunk_attention_workspace = _ws_empty(
         (core_num, QUERY_GROUP_TILE, workspace_heads, HEAD_DIM),
-        dtype=x.dtype,
-        device=device,
+        x.dtype,
     )
-    chunk_residual = torch.empty((QUERY_GROUP_TILE, hidden_size), dtype=x.dtype, device=device)
-    chunk_ffn = torch.empty((QUERY_GROUP_TILE, ffn_size), dtype=x.dtype, device=device)
-    chunk_attention_output = torch.empty((QUERY_GROUP_TILE, hidden_size), dtype=x.dtype, device=device)
-    chunk_output = torch.empty((QUERY_GROUP_TILE, hidden_size), dtype=x.dtype, device=device)
+    chunk_residual = _ws_empty((QUERY_GROUP_TILE, hidden_size), x.dtype)
+    chunk_ffn = _ws_empty((QUERY_GROUP_TILE, ffn_size), x.dtype)
+    chunk_attention_output = _ws_empty((QUERY_GROUP_TILE, hidden_size), x.dtype)
+    chunk_output = _ws_empty((QUERY_GROUP_TILE, hidden_size), x.dtype)
     # Partial chunks are the only allocation in the launch loop; process
     # segments sequentially so one padded tail set can serve every chunk.
-    tail_x = torch.empty((QUERY_GROUP_TILE, hidden_size), dtype=x.dtype, device=device)
-    tail_indices = torch.empty((QUERY_GROUP_TILE,), dtype=torch.uint32, device=device)
+    # Pre-fill padding once at init so per-block launches avoid repeating
+    # full-buffer fills when chunk_length stays constant across all blocks.
+    tail_x = _ws_empty((QUERY_GROUP_TILE, hidden_size), x.dtype)
+    tail_x.fill_(1.0)
+    tail_indices = _ws_empty((QUERY_GROUP_TILE,), torch.uint32)
     tail_rope = (
-        torch.empty(
+        _ws_empty(
             (QUERY_GROUP_TILE, cos_sin_cache.shape[1]),
-            dtype=cos_sin_cache.dtype,
-            device=device,
+            cos_sin_cache.dtype,
         )
         if use_rope
         else None
     )
+    if tail_rope is not None:
+        tail_rope.zero_()
 
     segment_plans = []
     for segment_start, segment_end in zip(stream_bounds[:-1], stream_bounds[1:]):
@@ -2208,6 +2509,48 @@ def _run_dit_block_dense_stream(
             gate_mlp,
         ) = adaln_params
 
+    attention_builder = minimax_h3_dit_stream_attention_kernel
+    mlp_builder = minimax_h3_dit_stream_mlp_kernel
+    mlp_args = (*(fc1_lora or (None, None)), *(fc2_lora or (None, None)))
+    if (
+        os.environ.get("MINIMAX_H3_DENSE_29604") == "1"
+        and stream_bounds == (0, 29604)
+        and tuple(x.shape) == (29604, 5376)
+        and core_num == 4
+        and kv_chunks == 60
+        and use_rope
+        and not return_intermediates
+        and all(pair is not None for pair in (qkv_lora, out_lora, fc1_lora, fc2_lora))
+        and (qkv_lora[0].shape[0], out_lora[0].shape[0], fc1_lora[0].shape[0], fc2_lora[0].shape[0])
+        == (384, 128, 128, 128)
+        and all(w.dtype == torch.float8_e4m3fn for w in (qkv_weight, out_weight, fc1_weight, fc2_weight))
+        and all(t is None for t in (qkv_scale2, out_scale2, fc1_scale2, fc2_scale2))
+        and all(
+            t is not None and t.dtype == torch.bfloat16 and tuple(t.shape) == shape
+            for t, shape in (
+                (qkv_scale, (21504, 42)),
+                (out_scale, (5376, 56)),
+                (fc1_scale, (224, 42)),
+                (fc2_scale, (42, 112)),
+            )
+        )
+    ):
+        from .lowres_attention import attention_29604
+        from ax_kernels.minimax_h3.dit_stream import minimax_h3_dit_stream_mlp_kernel as onchip_mlp
+
+        attention_builder = attention_29604
+        mlp_builder = onchip_mlp
+        attention_builder.cache_path = minimax_h3_dit_stream_attention_kernel.cache_path
+        attention_builder.run_mode = minimax_h3_dit_stream_attention_kernel.run_mode
+        mlp_builder.cache_path = minimax_h3_dit_stream_mlp_kernel.cache_path
+        mlp_builder.run_mode = minimax_h3_dit_stream_mlp_kernel.run_mode
+        # The packed B matrices include the LoRA scale. The on-chip MLP ABI
+        # needs a scalar for each branch and can skip publishing its FFN buffer.
+        if stream_ctx.unit_lora_scale is None:
+            stream_ctx.unit_lora_scale = torch.tensor([1.0], dtype=torch.float32, device=x.device)
+        unit = stream_ctx.unit_lora_scale
+        mlp_args = (False, *fc1_lora, unit, *fc2_lora, unit)
+
     stream_timing = (
         {"qkv": [], "attention": [], "mlp": [], "qkv_phase": 0.0, "qkv_prep": 0.0}
         if os.environ.get("MINIMAX_H3_TIME_STREAM") == "1"
@@ -2241,9 +2584,13 @@ def _run_dit_block_dense_stream(
             else:
                 # Only the final partial chunk needs a padded copy. RMSNorm(0)
                 # is undefined, so the padding rows get a finite filler.
+                # tail_x is pre-filled with 1.0 at context init; only refill when
+                # a subsequent segment shrinks chunk_length below the prior write.
                 x_chunk = stream_ctx.tail_x
-                x_chunk.fill_(1.0)
+                if chunk_length < stream_ctx.tail_valid_len:
+                    x_chunk.fill_(1.0)
                 x_chunk[:chunk_length] = x[chunk_start : chunk_start + chunk_length]
+                stream_ctx.tail_valid_len = chunk_length
                 # torch_axera has no uint32 device zero/slice-copy kernel,
                 # so build the padded index chunk on the host once per
                 # segment (2 KB upload); later blocks and steps reuse it.
@@ -2264,8 +2611,10 @@ def _run_dit_block_dense_stream(
                 else:
                     # Only the final partial chunk needs a padded copy.
                     rope_chunk = stream_ctx.tail_rope
-                    rope_chunk.zero_()
+                    if chunk_length < stream_ctx.tail_rope_valid_len:
+                        rope_chunk.zero_()
                     rope_chunk[:chunk_length] = rope_rows[chunk_start : chunk_start + chunk_length]
+                    stream_ctx.tail_rope_valid_len = chunk_length
             else:
                 rope_chunk = None
             # The RoPE rows above are already gathered for this chunk; the
@@ -2328,7 +2677,7 @@ def _run_dit_block_dense_stream(
             else:
                 attention_residual = chunk_residual
                 attention_target = chunk_attention_output
-            minimax_h3_dit_stream_attention_kernel[core_num](
+            attention_builder[core_num](
                 query_chunk["q"],
                 k_workspace,
                 v_workspace,
@@ -2361,7 +2710,7 @@ def _run_dit_block_dense_stream(
             else:
                 mlp_residual = chunk_residual
                 ffn_target = chunk_ffn
-            minimax_h3_dit_stream_mlp_kernel[core_num](
+            mlp_builder[core_num](
                 mlp_residual,
                 query_chunk["indices"],
                 norm2_weight,
@@ -2376,10 +2725,7 @@ def _run_dit_block_dense_stream(
                 fc2_scale2,
                 ffn_target,
                 output[chunk_start : chunk_start + QUERY_GROUP_TILE] if chunk_full else chunk_output,
-                None if fc1_lora is None else fc1_lora[0],
-                None if fc1_lora is None else fc1_lora[1],
-                None if fc2_lora is None else fc2_lora[0],
-                None if fc2_lora is None else fc2_lora[1],
+                *mlp_args,
             )
             if stream_timing is not None:
                 ax.synchronize_stream()

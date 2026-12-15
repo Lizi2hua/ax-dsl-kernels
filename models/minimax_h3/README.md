@@ -28,7 +28,7 @@ MiniMax-H3 在本仓库按三个正交核心模块组织，无重复代码：
 | `ax_kernels/minimax_h3_sol_vae/` | `ax-kernels/ax_kernels/minimax_h3_sol_vae/` | Sol 视频 VAE 解码器（MXFP8）ViT 窗口注意力/FFN AXDSL 内核与测试 |
 | `ax_kernels/minimax_h3_te/` | `ax-kernels/ax_kernels/minimax_h3_te/` | Qwen3-VL 视觉塔（ViT）AXDSL 内核与运行器 |
 | `axnn_dsl_kernels/minimax_h3_video_vae_enc/` | `axnn/axnn/dsl/kernels/minimax_h3_video_vae_enc/` | 视频 VAE 编码器（Multi-Frame）AXDSL 内核 |
-| `sgl_kernel_axera/minimax_h3/` | `sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/` | DiT FP8-block + LoRA bypass、Dense Attention Stream、Embedding、Final Layer、TE Refiner、LLM Residual、CMM 直读加载器 |
+| `sgl_kernel_axera/minimax_h3/` | `sgl-kernel-axera/python/sgl_kernel_axera/minimax_h3/` | DiT FP8-block + LoRA bypass、Dense Attention Stream（含 M=512 SHOCM QKV 与低清 `lowres_attention.py` `attention_29604`）、Embedding、Final Layer、TE Refiner、LLM Residual、CMM 直读加载器与 `_fast_cmm_io.c`（O_DIRECT + NEON STNP 加速扩展；打包时需在 `sgl-kernel-axera/pyproject.toml` 配置 `"sgl_kernel_axera.minimax_h3" = ["_fast_cmm_io.c"]`） |
 | `tools/` | `tools/minimax_h3/` | 权重打包、AWQ PQS 折叠、AdaLN 预计算、CMM 直读包构建、全套主机预编译脚本、音视频 AIR 编码器脚本（`tools/air/`）与原始板端指南（`BOARD_INFERENCE.md`、`CMM_WEIGHTS.md`） |
 
 ---

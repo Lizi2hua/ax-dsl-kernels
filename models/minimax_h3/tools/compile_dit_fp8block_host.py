@@ -18,6 +18,11 @@ kernel (bf16 A/B adapter fixtures at the payload's real ranks: qkv 384,
 out/fc1/fc2 128) consumed by the ``dit_fp8block_4step_bypass`` payload; the
 default arm keeps the plain graph for merged payloads.
 
+For the two-stage 672x384 first pass, use --dense-29604-only to prepare
+its two additional cache entries. Match MINIMAX_H3_MXFP8_IC_TILE to the
+board (512 on the B profile) and enable MINIMAX_H3_DENSE_29604=1 at serving.
+The standard dense-stream cache supplies QKV and other packed lengths.
+
 Usage (repo root, after ``source script/npu_dev``):
 
     TORCH_DEVICE_BACKEND_AUTOLOAD=0 \\
@@ -134,15 +139,15 @@ def _lora_fixtures():
     )
 
 
-def _compile_stream_entries(cache_root, t, m, fx, lora_fx):
+def _compile_stream_entries(cache_root, t, m, fx, lora_fx, *, kv_chunks=None, dense_29604_only=False):
     """Record the fixed-512 dense-stream kernel set (plain and lora variants).
 
     The three stream builders take only fixed shapes -- the request length
     lives in host-side launch planning and runtime control rows -- so these
-    entries serve every packed length up to ``MAX_KV_CHUNKS * 512`` tokens per
+    entries serve every packed length up to ``kv_chunks * 512`` tokens per
     segment. Fixtures mirror the serving launch ABI at the real geometry
-    (4 cores, 14 workspace heads, K/V capacity 51,200 rows, adaln plan rows
-    m*3).
+    (4 cores, 14 workspace heads, K/V capacity ``kv_chunks * 512`` rows,
+    adaln plan rows m*3).
     """
     from sgl_kernel_axera.minimax_h3.kernels import (
         MAX_KV_CHUNKS,
@@ -166,7 +171,7 @@ def _compile_stream_entries(cache_root, t, m, fx, lora_fx):
     bf = dict(dtype=torch.bfloat16)
     plan_rows = m * 3
     workspace_heads = (HEADS + CORE_NUM - 1) // CORE_NUM
-    kv_rows = MAX_KV_CHUNKS * 512
+    kv_rows = (MAX_KV_CHUNKS if kv_chunks is None else int(kv_chunks)) * 512
     chunk = 512
 
     # Per-chunk tensors (exactly what the run loop binds per launch).
@@ -182,8 +187,9 @@ def _compile_stream_entries(cache_root, t, m, fx, lora_fx):
     residual = torch.zeros(chunk, HIDDEN, **bf)
     attention_out = torch.zeros(chunk, HIDDEN, **bf)
     ffn_ws = torch.zeros(chunk, FFN, **bf)
-    controls_i32 = (0, 512, t)  # range_stop, range_step, valid_len
-    controls_u32 = (0, 512)  # segment_offset, tail_offset
+    tail_start = (t - 1) // chunk * chunk
+    controls_i32 = (tail_start, chunk, t)  # range_stop, range_step, valid_len
+    controls_u32 = (0, tail_start)  # segment_offset, tail_offset
     shift_scale = torch.zeros(plan_rows, HIDDEN, **bf)
     gate = torch.zeros(plan_rows, HIDDEN, **bf)
 
@@ -192,28 +198,42 @@ def _compile_stream_entries(cache_root, t, m, fx, lora_fx):
         out_lora = None if lora_pair is None else lora_pair["out"]
         fc1_lora = None if lora_pair is None else lora_pair["fc1"]
         fc2_lora = None if lora_pair is None else lora_pair["fc2"]
-        minimax_h3_dit_stream_qkv_kernel[CORE_NUM](
-            x_chunk,
-            index_chunk,
-            torch.zeros(HIDDEN, **bf),
-            shift_scale,
-            shift_scale,
-            fx["qkv_codes"].view(FP8),
-            torch.zeros(HEAD_DIM, **bf),
-            torch.zeros(HEAD_DIM, **bf),
-            rope_chunk,
-            position_ids,
-            fx["qkv_scale"],
-            None,
-            q_chunk,
-            k_ws,
-            v_ws,
-            chunk_offset,
-            True,
-            None if qkv_lora is None else qkv_lora[0],
-            None if qkv_lora is None else qkv_lora[1],
-        )
-        minimax_h3_dit_stream_attention_kernel[CORE_NUM](
+        attention_builder = minimax_h3_dit_stream_attention_kernel
+        mlp_builder = minimax_h3_dit_stream_mlp_kernel
+        mlp_args = (*(fc1_lora or (None, None)), *(fc2_lora or (None, None)))
+        if dense_29604_only:
+            from sgl_kernel_axera.minimax_h3.lowres_attention import attention_29604
+            from ax_kernels.minimax_h3.dit_stream import minimax_h3_dit_stream_mlp_kernel as onchip_mlp
+
+            attention_builder, mlp_builder = attention_29604, onchip_mlp
+            for builder in (attention_builder, mlp_builder):
+                builder.enable_cache = True
+                builder.cache_path = cache_root
+            unit = torch.ones(1, dtype=torch.float32)
+            mlp_args = (False, *fc1_lora, unit, *fc2_lora, unit)
+        else:
+            minimax_h3_dit_stream_qkv_kernel[CORE_NUM](
+                x_chunk,
+                index_chunk,
+                torch.zeros(HIDDEN, **bf),
+                shift_scale,
+                shift_scale,
+                fx["qkv_codes"].view(FP8),
+                torch.zeros(HEAD_DIM, **bf),
+                torch.zeros(HEAD_DIM, **bf),
+                rope_chunk,
+                position_ids,
+                fx["qkv_scale"],
+                None,
+                q_chunk,
+                k_ws,
+                v_ws,
+                chunk_offset,
+                True,
+                None if qkv_lora is None else qkv_lora[0],
+                None if qkv_lora is None else qkv_lora[1],
+            )
+        attention_builder[CORE_NUM](
             q_chunk,
             k_ws,
             v_ws,
@@ -234,7 +254,7 @@ def _compile_stream_entries(cache_root, t, m, fx, lora_fx):
             None if out_lora is None else out_lora[0],
             None if out_lora is None else out_lora[1],
         )
-        minimax_h3_dit_stream_mlp_kernel[CORE_NUM](
+        mlp_builder[CORE_NUM](
             residual,
             index_chunk,
             torch.zeros(HIDDEN, **bf),
@@ -249,11 +269,12 @@ def _compile_stream_entries(cache_root, t, m, fx, lora_fx):
             None,
             ffn_ws,
             attention_out,
-            None if fc1_lora is None else fc1_lora[0],
-            None if fc1_lora is None else fc1_lora[1],
-            None if fc2_lora is None else fc2_lora[0],
-            None if fc2_lora is None else fc2_lora[1],
+            *mlp_args,
         )
+
+    if dense_29604_only:
+        stream_call(lora_fx)
+        return
 
     stream_call()
     if lora_fx is not None:
@@ -295,7 +316,23 @@ def main():
         action="store_true",
         help="also record the fixed-512 dense-stream kernel set (length-"
         "independent: one entry set serves every request length up to "
-        "MAX_KV_CHUNKS x 512 tokens per segment)",
+        "kv_chunks x 512 tokens per segment)",
+    )
+    p.add_argument(
+        "--kv-chunks",
+        type=int,
+        default=None,
+        help="override K/V chunk capacity for --stream (e.g. 227 for 15s 768p)",
+    )
+    p.add_argument(
+        "--stream-only",
+        action="store_true",
+        help="compile only embedding + dense-stream + final-stream entries (skip monolithic dense block/final)",
+    )
+    p.add_argument(
+        "--dense-29604-only",
+        action="store_true",
+        help="compile only the 672x384 stage-1 profile (29604 tokens, 4 cores, FP8 + LoRA)",
     )
     a = p.parse_args()
 
@@ -326,6 +363,10 @@ def main():
     m = a.adaln_slots
     bf = dict(dtype=torch.bfloat16)
     fx = _block_fixtures()
+
+    if a.dense_29604_only:
+        _compile_stream_entries(out, 29604, 3, fx, _lora_fixtures(), kv_chunks=60, dense_29604_only=True)
+        return 0
 
     # -- embedding kernel: (kf + audio) and (video + dummy audio) call shapes.
     # Destination bases are a runtime INT32 [2] tensor and the packed working
@@ -393,30 +434,39 @@ def main():
             core_num=CORE_NUM,
         )
 
-    block_call()
-    if a.lora:
-        block_call(_lora_fixtures())
+    if not a.stream_only:
+        block_call()
+        if a.lora:
+            block_call(_lora_fixtures())
 
-    if a.stream:
-        _compile_stream_entries(out, t, m, fx, _lora_fixtures() if a.lora else None)
+    if a.stream or a.stream_only:
+        _compile_stream_entries(
+            out,
+            t,
+            m,
+            fx,
+            _lora_fixtures() if a.lora else None,
+            kv_chunks=a.kv_chunks,
+        )
 
     # -- final layer kernel --
-    inverse = torch.zeros(t, dtype=torch.int64)
-    run_minimax_h3_final_layer(
-        torch.zeros(t, HIDDEN, **bf),
-        inverse,
-        torch.zeros(HIDDEN, **bf),  # final norm
-        torch.zeros(96, HIDDEN, **bf),  # video head
-        torch.zeros(96, **bf),
-        torch.zeros(32, HIDDEN, **bf),  # audio head
-        torch.zeros(32, **bf),
-        adaln_input=torch.zeros(m, 8, **bf),
-        adaln_params=(
-            torch.zeros(m, HIDDEN, **bf),
-            torch.zeros(m, HIDDEN, **bf),
-        ),
-        core_num=CORE_NUM,
-    )
+    if not a.stream_only:
+        inverse = torch.zeros(t, dtype=torch.int64)
+        run_minimax_h3_final_layer(
+            torch.zeros(t, HIDDEN, **bf),
+            inverse,
+            torch.zeros(HIDDEN, **bf),  # final norm
+            torch.zeros(96, HIDDEN, **bf),  # video head
+            torch.zeros(96, **bf),
+            torch.zeros(32, HIDDEN, **bf),  # audio head
+            torch.zeros(32, **bf),
+            adaln_input=torch.zeros(m, 8, **bf),
+            adaln_params=(
+                torch.zeros(m, HIDDEN, **bf),
+                torch.zeros(m, HIDDEN, **bf),
+            ),
+            core_num=CORE_NUM,
+        )
 
     models = sorted(out.glob("*.compiled.axmodel"))
     print(f"cache dir: {out}")

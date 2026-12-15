@@ -23,6 +23,7 @@ from .dense_attn import run_ltx_attn_out_post
 from .dense_attn import run_ltx_dense_attention
 from .dense_attn import run_ltx_kv_proj
 from .dense_attn import run_ltx_q_proj
+from .dense_attn import run_ltx_qkv_sol_repack
 from .ffn import LTX_FFN_CHUNK_TOKENS
 from .ffn import LTX_FFN_ROW_TILE
 from .ffn import run_ltx_ffn
@@ -32,6 +33,7 @@ from .sol_attn import LTX_SOL_BLOCK
 from .sol_attn import LtxSolAttnStreamContext
 from .sol_attn import init_ltx_sol_attn_stream
 from .sol_attn import run_ltx_sol_attn
+from .sol_attn import run_ltx_sol_attn_prepacked
 
 STAGE2_SIGMAS = (0.909375, 0.725, 0.421875, 0.0)
 STAGE2_SOL_TAUS = (1.0, 1.25, 1.5)
@@ -150,8 +152,9 @@ class LtxAVStreamContext:
     """Persistent device workspaces for streaming LTX-2.5 AV Transformer blocks.
 
     Mirrors ``MinimaxH3DitStreamContext``: owns the chunked Video Sol-Attn
-    stream context plus reusable cross-core ``sq_workspace`` and FFN scratch
-    buffers so 48 layers x 3 steps avoid repeated large DDR allocations.
+    stream context plus reusable FFN scratch and legacy ``sq_workspace``
+    buffers (kept for API compatibility; QK/Post-SA RMSNorm now reduces in
+    ``SHARED_OCM``) so 48 layers x 3 steps avoid repeated large DDR allocations.
     """
 
     v_tokens: int
@@ -190,6 +193,8 @@ class LtxAVStreamContext:
                 stream_ctx=self.video_sol_ctx,
             )
 
+        # Metadata enabling _run_attention_sublayer to fuse QKV projection directly into Sol-Attn workspaces.
+        _sol_fn._ltx_sol_spec = (self.video_sol_ctx, float(tau), int(sink_tokens), int(sink_start))
         return _sol_fn
 
     def make_stage2_layer_attn_fn(
@@ -209,6 +214,7 @@ class LtxAVStreamContext:
                 return run_ltx_dense_attention(q, k, v, core_num=self.core_num)
             return sol_fn(q, k, v)
 
+        _layer_fn._ltx_layer_sol_fn = lambda layer_idx: None if layer_idx in dense_set else sol_fn
         return _layer_fn
 
 
@@ -302,64 +308,121 @@ def _run_attention_sublayer(
         else:
             gate_src = x_q
 
-    q = run_ltx_q_proj(
-        x_q,
-        weights.q_weight,
-        weights.q_bias,
-        weights.q_norm_weight,
-        heads=weights.heads,
-        head_dim=weights.head_dim,
-        q_scale=weights.q_scale,
-        q_scale2=weights.q_scale2,
-        q_lora=weights.q_lora,
-        scale=q_scale,
-        shift=q_shift,
-        affine_only_mod=q_affine_only,
-        cos_pe=q_cos,
-        sin_pe=q_sin,
-        eps=eps,
-        core_num=core_num,
-        row_tile=row_tile,
-        sq_workspace=q_sq_workspace,
-        mod_out=emit_mod_out,
+    sol_spec = getattr(attn_fn, "_ltx_sol_spec", None) if (attn_fn is not None and attn_mask is None) else None
+    use_fused_sol = bool(
+        sol_spec is not None
+        and x_q is x_kv
+        and q_scale is kv_scale
+        and q_shift is kv_shift
+        and q_affine_only == kv_affine_only
+        and q_cos is k_cos
+        and q_sin is k_sin
+        and weights.gate_logits_weight is None
+        and sol_spec[0].core_num == core_num
+        and sol_spec[0].tokens == x_q.shape[0]
+        and sol_spec[0].heads == weights.heads
+        and sol_spec[0].head_dim == weights.head_dim
+        and sol_spec[0].device == x_q.device
     )
-    k, v = run_ltx_kv_proj(
-        x_kv,
-        weights.k_weight,
-        weights.k_bias,
-        weights.k_norm_weight,
-        weights.v_weight,
-        weights.v_bias,
-        heads=weights.heads,
-        head_dim=weights.head_dim,
-        k_scale=weights.k_scale,
-        k_scale2=weights.k_scale2,
-        v_scale=weights.v_scale,
-        v_scale2=weights.v_scale2,
-        k_lora=weights.k_lora,
-        v_lora=weights.v_lora,
-        scale=kv_scale,
-        shift=kv_shift,
-        affine_only_mod=kv_affine_only,
-        cos_pe=k_cos,
-        sin_pe=k_sin,
-        eps=eps,
-        core_num=core_num,
-        row_tile=row_tile,
-        sq_workspace=kv_sq_workspace,
-    )
-    if attn_fn is not None and attn_mask is None:
-        attn_out = attn_fn(q, k, v)
-    else:
-        attn_out = run_ltx_dense_attention(
-            q,
-            k,
-            v,
-            attn_mask=attn_mask,
+
+    if use_fused_sol:
+        sol_ctx, sol_tau, sol_sink_tokens, sol_sink_start = sol_spec
+        run_ltx_qkv_sol_repack(
+            x_q,
+            weights.q_weight,
+            weights.q_bias,
+            weights.q_norm_weight,
+            weights.k_weight,
+            weights.k_bias,
+            weights.k_norm_weight,
+            weights.v_weight,
+            weights.v_bias,
+            sol_ctx=sol_ctx,
+            heads=weights.heads,
+            head_dim=weights.head_dim,
+            q_scale=weights.q_scale,
+            q_scale2=weights.q_scale2,
+            k_scale=weights.k_scale,
+            k_scale2=weights.k_scale2,
+            v_scale=weights.v_scale,
+            v_scale2=weights.v_scale2,
+            q_lora=weights.q_lora,
+            k_lora=weights.k_lora,
+            v_lora=weights.v_lora,
+            scale=q_scale,
+            shift=q_shift,
+            affine_only_mod=q_affine_only,
+            cos_pe=q_cos,
+            sin_pe=q_sin,
+            eps=eps,
             core_num=core_num,
-            q_tile=q_tile,
-            kv_tile=kv_tile,
+            row_tile=row_tile,
         )
+        attn_out = run_ltx_sol_attn_prepacked(
+            sol_ctx,
+            tau=sol_tau,
+            sink_tokens=sol_sink_tokens,
+            sink_start=sol_sink_start,
+        )
+    else:
+        q = run_ltx_q_proj(
+            x_q,
+            weights.q_weight,
+            weights.q_bias,
+            weights.q_norm_weight,
+            heads=weights.heads,
+            head_dim=weights.head_dim,
+            q_scale=weights.q_scale,
+            q_scale2=weights.q_scale2,
+            q_lora=weights.q_lora,
+            scale=q_scale,
+            shift=q_shift,
+            affine_only_mod=q_affine_only,
+            cos_pe=q_cos,
+            sin_pe=q_sin,
+            eps=eps,
+            core_num=core_num,
+            row_tile=row_tile,
+            sq_workspace=q_sq_workspace,
+            mod_out=emit_mod_out,
+        )
+        k, v = run_ltx_kv_proj(
+            x_kv,
+            weights.k_weight,
+            weights.k_bias,
+            weights.k_norm_weight,
+            weights.v_weight,
+            weights.v_bias,
+            heads=weights.heads,
+            head_dim=weights.head_dim,
+            k_scale=weights.k_scale,
+            k_scale2=weights.k_scale2,
+            v_scale=weights.v_scale,
+            v_scale2=weights.v_scale2,
+            k_lora=weights.k_lora,
+            v_lora=weights.v_lora,
+            scale=kv_scale,
+            shift=kv_shift,
+            affine_only_mod=kv_affine_only,
+            cos_pe=k_cos,
+            sin_pe=k_sin,
+            eps=eps,
+            core_num=core_num,
+            row_tile=row_tile,
+            sq_workspace=kv_sq_workspace,
+        )
+        if attn_fn is not None and attn_mask is None:
+            attn_out = attn_fn(q, k, v)
+        else:
+            attn_out = run_ltx_dense_attention(
+                q,
+                k,
+                v,
+                attn_mask=attn_mask,
+                core_num=core_num,
+                q_tile=q_tile,
+                kv_tile=kv_tile,
+            )
 
     return run_ltx_attn_out_post(
         attn_out,
@@ -709,12 +772,19 @@ def run_ltx_av_refiner_step(
         audio_latent, audio_patchify_weight, audio_patchify_bias, lora=audio_patchify_lora, core_num=core_num
     )
 
+    layer_sol_getter = (
+        getattr(layer_video_attn_fn, "_ltx_layer_sol_fn", None) if layer_video_attn_fn is not None else None
+    )
     for layer_idx, (bw, bm) in enumerate(zip(blocks, block_mods, strict=True)):
-        v_fn = (
-            (lambda q, k, v, idx=layer_idx: layer_video_attn_fn(idx, q, k, v))
-            if layer_video_attn_fn is not None
-            else None
-        )
+        if layer_video_attn_fn is not None:
+            sol_layer_fn = None if layer_sol_getter is None else layer_sol_getter(layer_idx)
+            v_fn = (
+                sol_layer_fn
+                if sol_layer_fn is not None
+                else (lambda q, k, v, idx=layer_idx: layer_video_attn_fn(idx, q, k, v))
+            )
+        else:
+            v_fn = None
         vx, ax_h = run_ltx_av_block(
             vx,
             ax_h,

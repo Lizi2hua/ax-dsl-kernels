@@ -20,8 +20,8 @@ run with assertions enabled (never ``python -O``).
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+import os
 from typing import Sequence
 
 import torch
@@ -34,12 +34,14 @@ from .conv3d_common import run_bilinear_upsample2x_ndhwc
 from .conv3d_common import run_conv3d_ndhwc
 from .conv3d_common import run_depthwise_temporal_conv3d_ndhwc
 from .conv3d_common import run_pointwise_conv3d_ndhwc
+from .conv3d_fused import run_conv3d_ndhwc_prepacked
 from .norm3d_common import _check_same_device
 from .norm3d_common import _range_row_indices
 from .norm3d_common import _row_shard
 from .norm3d_common import _scalar_i32
 from .norm3d_common import _select_row_tile
 from .norm3d_common import _uniform_range_split
+from .norm3d_common import _uniform_range_unroll
 from .norm3d_common import run_groupnorm_ndhwc
 from .runtime import ensure_brun_session
 from .spark_stage2_ref import H3_LATENTS_MEAN
@@ -97,7 +99,9 @@ def h3_upscaler_norm_denorm_kernel(x, mean, std, output, denormalize, row_tile):
             ax.dsl.select_scatter(out_tile, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx, start, stop, step, body, output)
+        ax.dsl.range(
+            idx, start, stop, step, body, output, unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num)
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -139,7 +143,9 @@ def h3_upscaler_residual_add_kernel(a, b, output, row_tile):
             ax.dsl.select_scatter(sum_tile, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx, start, stop, step, body, output)
+        ax.dsl.range(
+            idx, start, stop, step, body, output, unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num)
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -273,6 +279,7 @@ def run_h3_upscaler_resblock3d(
     num_groups: int = 32,
     eps: float = UPSCALER_NORM_EPS,
     core_num: int = 4,
+    prepacked_weights: bool = False,
     scratch_a: torch.Tensor | None = None,
     scratch_b: torch.Tensor | None = None,
     output: torch.Tensor | None = None,
@@ -293,15 +300,27 @@ def run_h3_upscaler_resblock3d(
         core_num=core_num,
         output=buf_a,
     )
-    run_conv3d_ndhwc(
-        buf_a,
-        weights.in_conv_weight,
-        weights.in_conv_bias,
-        stride=(1, 1, 1),
-        padding=(1, 1, 1, 1, 1, 1),
-        core_num=core_num,
-        output=buf_b,
-    )
+    if prepacked_weights:
+        run_conv3d_ndhwc_prepacked(
+            buf_a,
+            weights.in_conv_weight,
+            weights.in_conv_bias,
+            padding=(1, 1, 1, 1, 1, 1),
+            temporal_pad_mode="zeros",
+            spatial_pad_mode="zeros",
+            core_num=core_num,
+            output=buf_b,
+        )
+    else:
+        run_conv3d_ndhwc(
+            buf_a,
+            weights.in_conv_weight,
+            weights.in_conv_bias,
+            stride=(1, 1, 1),
+            padding=(1, 1, 1, 1, 1, 1),
+            core_num=core_num,
+            output=buf_b,
+        )
     run_groupnorm_ndhwc(
         buf_b,
         weights.out_norm_weight,
@@ -314,6 +333,18 @@ def run_h3_upscaler_resblock3d(
         core_num=core_num,
         output=buf_a,
     )
+    if prepacked_weights:
+        return run_conv3d_ndhwc_prepacked(
+            buf_a,
+            weights.out_conv_weight,
+            weights.out_conv_bias,
+            residual=x_c,
+            padding=(1, 1, 1, 1, 1, 1),
+            temporal_pad_mode="zeros",
+            spatial_pad_mode="zeros",
+            core_num=core_num,
+            output=out,
+        )
     run_conv3d_ndhwc(
         buf_a,
         weights.out_conv_weight,
@@ -388,11 +419,12 @@ def run_h3_upscaler_segment(
     conv_out_bias: torch.Tensor,
     num_groups: int = 32,
     core_num: int = 4,
+    prepacked_weights: bool = False,
 ) -> torch.Tensor:
     """Run one temporal segment through ``LatentResizer3D._forward_seg`` in ``NDHWC``."""
     seg_c = seg_ndhwc.contiguous()
     _, t_seg, ih, iw, _ = seg_c.shape
-    channels = conv_in_weight.shape[0]
+    channels = conv_in_weight.shape[3] if prepacked_weights else conv_in_weight.shape[0]
     dev = seg_c.device
 
     lo_a = torch.empty((1, t_seg, ih, iw, channels), dtype=torch.bfloat16, device=dev)
@@ -400,15 +432,27 @@ def run_h3_upscaler_segment(
     lo_s1 = torch.empty_like(lo_a)
     lo_s2 = torch.empty_like(lo_a)
 
-    run_conv3d_ndhwc(
-        seg_c,
-        conv_in_weight,
-        conv_in_bias,
-        stride=(1, 1, 1),
-        padding=(1, 1, 1, 1, 1, 1),
-        core_num=core_num,
-        output=lo_a,
-    )
+    if prepacked_weights:
+        run_conv3d_ndhwc_prepacked(
+            seg_c,
+            conv_in_weight,
+            conv_in_bias,
+            padding=(1, 1, 1, 1, 1, 1),
+            temporal_pad_mode="zeros",
+            spatial_pad_mode="zeros",
+            core_num=core_num,
+            output=lo_a,
+        )
+    else:
+        run_conv3d_ndhwc(
+            seg_c,
+            conv_in_weight,
+            conv_in_bias,
+            stride=(1, 1, 1),
+            padding=(1, 1, 1, 1, 1, 1),
+            core_num=core_num,
+            output=lo_a,
+        )
     src, dst = lo_a, lo_b
     for block in in_blocks:
         if isinstance(block, H3UpscalerResBlockWeights):
@@ -417,6 +461,7 @@ def run_h3_upscaler_segment(
                 block,
                 num_groups=num_groups,
                 core_num=core_num,
+                prepacked_weights=prepacked_weights,
                 scratch_a=lo_s1,
                 scratch_b=lo_s2,
                 output=dst,
@@ -448,6 +493,7 @@ def run_h3_upscaler_segment(
                 block,
                 num_groups=num_groups,
                 core_num=core_num,
+                prepacked_weights=prepacked_weights,
                 scratch_a=hi_s1,
                 scratch_b=hi_s2,
                 output=dst,
@@ -474,6 +520,16 @@ def run_h3_upscaler_segment(
         core_num=core_num,
         output=hi_s1,
     )
+    if prepacked_weights:
+        return run_conv3d_ndhwc_prepacked(
+            hi_s1,
+            conv_out_weight,
+            conv_out_bias,
+            padding=(1, 1, 1, 1, 1, 1),
+            temporal_pad_mode="zeros",
+            spatial_pad_mode="zeros",
+            core_num=core_num,
+        )
     return run_conv3d_ndhwc(
         hi_s1,
         conv_out_weight,
@@ -501,6 +557,7 @@ def run_h3_upscaler(
     enable_chunking: bool = True,
     chunk_size: int = 32,
     core_num: int = 4,
+    prepacked_weights: bool = False,
 ) -> torch.Tensor:
     """Execute ``upscale_comfy_normalized_h3`` (``D(model(N(x)))`` + temporal chunking)."""
     x_c = normalized_h3_ndhwc.contiguous()
@@ -539,6 +596,7 @@ def run_h3_upscaler(
             conv_out_bias=conv_out_bias,
             num_groups=num_groups,
             core_num=core_num,
+            prepacked_weights=prepacked_weights,
         )
     else:
         # Replicate-pad temporal ends and blend chunk overlaps on CPU when inputs live
@@ -566,6 +624,7 @@ def run_h3_upscaler(
                 conv_out_bias=conv_out_bias,
                 num_groups=num_groups,
                 core_num=core_num,
+                prepacked_weights=prepacked_weights,
             )
             seg_host = seg_out.cpu() if dev.type != "cpu" else seg_out
             valid = seg_host[:, seg["s0"] : seg["s1"], :, :, :].float()

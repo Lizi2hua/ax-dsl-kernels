@@ -1,0 +1,780 @@
+diff --git a/axnn/axnn/backend/ax8860/cmd_dau.py b/axnn/axnn/backend/ax8860/cmd_dau.py
+index 6f0c32e9d6..1fe179cc60 100644
+--- a/axnn/axnn/backend/ax8860/cmd_dau.py
++++ b/axnn/axnn/backend/ax8860/cmd_dau.py
+@@ -1,13 +1,14 @@
+ import math
+-import numpy as np
+ import typing
+ 
++import numpy as np
++
+ from axnn.backend import Allocation
+-from axnn.backend.base import Kind
+ from axnn.backend.ax8860 import backend_types as types
+-from axnn.backend.ax8860 import subip
+ from axnn.backend.ax8860 import cmd_base
++from axnn.backend.ax8860 import subip
+ from axnn.backend.ax8860.teng_reshape import make_padding
++from axnn.backend.base import Kind
+ from axnn.opset import tensor
+ from axnn.opset import utils
+ 
+@@ -236,8 +237,9 @@ class Dau(cmd_base.BaseCmd):
+             dau_core.max_cfg.data_mode = {"BF16": 0, "FP16": 1, "FP32": 2}[t_input.dtype.typename]
+             dau_core.max_cfg.cmp_mode = 0
+             dau_core.max_cfg.ch_num_m1 = t_input.shape[-1] - 1
+-            # nmc
+-            mcb.cfgs[0].dau.wdmaocm.nmc_op_type = 1  # -=
++            # Enable NMC subtract only when the output explicitly requests NMC (e.g. reduce_max_sub).
++            if self._out_nmcs and self._out_nmcs[0]:
++                mcb.cfgs[0].dau.wdmaocm.nmc_op_type = 1  # -=
+ 
+         # config pixel_repeat
+         if self.pixel_repeat is not None:
+diff --git a/axnn/axnn/dsl/builder_.py b/axnn/axnn/dsl/builder_.py
+index 01c2fcca94..6ea259355b 100644
+--- a/axnn/axnn/dsl/builder_.py
++++ b/axnn/axnn/dsl/builder_.py
+@@ -681,16 +681,19 @@ class KernelBuilder:
+         """Cache source/return metadata without populating a recording context."""
+         if self._cached_ast is not None:
+             return
+-        source_lines, source_start_line = inspect.getsourcelines(self.func)
+-        source = "".join(source_lines)
++        from axnn.dsl.cache import _get_func_ast_and_source_span
++
++        tree, filename, lines, start_line, end_line = _get_func_ast_and_source_span(self.func)
++        if end_line is not None and start_line >= 1 and end_line <= len(lines):
++            source = "".join(lines[start_line - 1 : end_line])
++        else:
++            source = "".join(lines)
+ 
+         self.dsl_kernel_name = self.func.__qualname__
+         self.dsl_kernel_source = source
+-        self.dsl_kernel_source_file = inspect.getsourcefile(self.func) or inspect.getfile(self.func)
+-        self.dsl_kernel_source_start_line = source_start_line
++        self.dsl_kernel_source_file = filename
++        self.dsl_kernel_source_start_line = start_line
+ 
+-        source = textwrap.dedent(source)
+-        tree = ast.parse(source)
+         return_stmt = tree.body[0].body[-1]
+         assert isinstance(return_stmt, ast.Return), "the last line of a kernel must be a return statement of outputs"
+         if isinstance(return_stmt.value, ast.Tuple):
+diff --git a/axnn/axnn/dsl/cache.py b/axnn/axnn/dsl/cache.py
+index 982946aa6e..5b98b298f2 100644
+--- a/axnn/axnn/dsl/cache.py
++++ b/axnn/axnn/dsl/cache.py
+@@ -2,11 +2,13 @@
+ 
+ import ast
+ import builtins
++from dataclasses import dataclass
+ from enum import Enum
+ import functools
+ import importlib.metadata
+ import inspect
+ import json
++import linecache
+ import platform
+ import re
+ import sys
+@@ -119,13 +121,340 @@ def _skip_helper_ast(target, internal_distributions):
+     return module_name.startswith(_FRAMEWORK_MODULE_PREFIXES) or _is_external_dependency(target, internal_distributions)
+ 
+ 
++@functools.cache
++def _toolchain_version_and_commit():
++    """Cache toolchain version and commit once per process to avoid repeated git/file probes."""
++    from axnn.yamain.command.version import commit
++    from axnn.yamain.command.version import version
++
++    return version(), commit()
++
++
++@dataclass(frozen=True)
++class _FuncAstSummary:
++    ast_dump: str
++    func_ast_calls: tuple
++    dep_events: tuple
++    ext_events: tuple
++
++
++_MODULE_AST_INDEX_CACHE = {}
++_FUNC_AST_SUMMARY_CACHE = {}
++
++
++def _walk_func_defs(stmts, index):
++    """Collect FunctionDef/AsyncFunctionDef nodes by only descending statement containers."""
++    stack = [stmts]
++    while stack:
++        seq = stack.pop()
++        for node in seq:
++            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
++                lineno = node.lineno
++                if lineno in index:
++                    index[lineno] = None
++                else:
++                    start_line = node.decorator_list[0].lineno if node.decorator_list else lineno
++                    end_line = getattr(node, "end_lineno", None)
++                    index[lineno] = (node, start_line, end_line)
++                if node.body:
++                    stack.append(node.body)
++            elif isinstance(node, ast.ClassDef):
++                if node.body:
++                    stack.append(node.body)
++            elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
++                if node.body:
++                    stack.append(node.body)
++                if node.orelse:
++                    stack.append(node.orelse)
++            elif isinstance(node, (ast.With, ast.AsyncWith)):
++                if node.body:
++                    stack.append(node.body)
++            elif isinstance(node, ast.Try):
++                if node.body:
++                    stack.append(node.body)
++                if node.orelse:
++                    stack.append(node.orelse)
++                if node.finalbody:
++                    stack.append(node.finalbody)
++                for h in node.handlers:
++                    if h.body:
++                        stack.append(h.body)
++            elif hasattr(ast, "TryStar") and isinstance(node, ast.TryStar):
++                if node.body:
++                    stack.append(node.body)
++                if node.orelse:
++                    stack.append(node.orelse)
++                if node.finalbody:
++                    stack.append(node.finalbody)
++                for h in node.handlers:
++                    if h.body:
++                        stack.append(h.body)
++            elif hasattr(ast, "Match") and isinstance(node, ast.Match):
++                for case in node.cases:
++                    if case.body:
++                        stack.append(case.body)
++
++
++def _get_module_func_index(filename, lines):
++    """Parse a Python source file once via C ast.parse and index functions by def lineno."""
++    cache_key = (filename, id(lines), len(lines))
++    cached = _MODULE_AST_INDEX_CACHE.get(cache_key)
++    if cached is not None:
++        return cached
++    try:
++        mod_tree = ast.parse("".join(lines), filename=filename)
++    except SyntaxError:
++        _MODULE_AST_INDEX_CACHE[cache_key] = None
++        return None
++
++    index = {}
++    _walk_func_defs(mod_tree.body, index)
++    _MODULE_AST_INDEX_CACHE[cache_key] = index
++    return index
++
++
++def _get_func_ast_and_source_span(target):
++    """Return ``(ast.Module, filename, lines, start_line, end_line)`` using fast module-AST indexing."""
++    code = getattr(target, "__code__", None)
++    if code is not None:
++        filename = inspect.getsourcefile(target)
++        if filename:
++            lines = linecache.getlines(filename, getattr(target, "__globals__", None))
++            if lines:
++                index = _get_module_func_index(filename, lines)
++                if index is not None:
++                    entry = index.get(code.co_firstlineno)
++                    if entry is not None:
++                        node, start_line, end_line = entry
++                        if node.name == target.__name__:
++                            return (
++                                ast.Module(body=[node], type_ignores=[]),
++                                filename,
++                                lines,
++                                start_line,
++                                end_line,
++                            )
++    source_lines, start_line = inspect.getsourcelines(target)
++    source = "".join(source_lines)
++    tree = ast.parse(textwrap.dedent(source))
++    filename = inspect.getsourcefile(target) or inspect.getfile(target)
++    return tree, filename, source_lines, start_line, start_line + len(source_lines) - 1
++
++
++def _extract_attr_chain(node):
++    """Extract ``(root_name, (attr1, attr2, ...))`` from a Name or Attribute AST node, else None."""
++    attrs = []
++    cur = node
++    while isinstance(cur, ast.Attribute):
++        attrs.append(cur.attr)
++        cur = cur.value
++    if not isinstance(cur, ast.Name):
++        return None
++    attrs.reverse()
++    return (cur.id, tuple(attrs))
++
++
++def _resolve_chain(owner_func, root_name, attrs, missing=None):
++    """Resolve ``(root_name, attrs)`` dynamically in ``owner_func``'s closure/globals."""
++    owner = _resolve_closure_name(owner_func, root_name, missing)
++    if not attrs:
++        return owner
++    if owner is None or owner is missing:
++        return None
++    for attr in attrs:
++        owner = getattr(owner, attr, None)
++        if owner is None:
++            return None
++    return owner
++
++
++def _get_func_ast_summary(target):
++    """Parse and analyze a function's AST at most once per code object."""
++    code = getattr(target, "__code__", None)
++    if code is not None:
++        cached = _FUNC_AST_SUMMARY_CACHE.get(code)
++        if cached is not None:
++            return cached
++    try:
++        tree, _, _, _, _ = _get_func_ast_and_source_span(target)
++    except (OSError, TypeError):
++        return None
++
++    ast_dump_str = ast.dump(tree)
++
++    func_ast_calls = []
++    dep_events = []
++    ext_events = []
++    local_names = set(dir(builtins))
++    _Name = ast.Name
++    _Call = ast.Call
++    _Load = ast.Load
++    _Store = ast.Store
++    _FunctionDef = ast.FunctionDef
++    _Import = ast.Import
++    _ImportFrom = ast.ImportFrom
++    _AST = ast.AST
++
++    # Single-pass combined traversal matching all three original NodeVisitors in exact DFS order:
++    # - in_func_body=True: inside FunctionDef defaults/kw_defaults/body (all 3 visitors active)
++    # - in_func_body=False: inside FunctionDef decorators/annotations/returns (only DepVisitor active)
++    def _walk(node, in_func_body):
++        if isinstance(node, _FunctionDef):
++            # DepVisitor visits FunctionDef fields in declaration order (args, body, decorator_list, returns).
++            # FuncAstVisitor and ExtVisitor only visit defaults, kw_defaults, and body.
++            # Notice: in AST field order of FunctionDef:
++            #   ('name', 'args', 'body', 'decorator_list', 'returns', 'type_comment', 'type_params')
++            # Inside arguments: ('posonlyargs', 'args', 'vararg', 'kwonlyargs', 'kw_defaults', 'kwarg', 'defaults').
++            # Wait: DepVisitor visits `kw_defaults` BEFORE `defaults`, whereas FuncAstVisitor/ExtVisitor
++            # visit `defaults` BEFORE `kw_defaults`! So handle FunctionDef args cleanly.
++            if in_func_body:
++                local_names.add(node.name)
++                a = node.args
++                for arg in a.posonlyargs:
++                    local_names.add(arg.arg)
++                for arg in a.args:
++                    local_names.add(arg.arg)
++                for arg in a.kwonlyargs:
++                    local_names.add(arg.arg)
++                if a.vararg is not None:
++                    local_names.add(a.vararg.arg)
++                if a.kwarg is not None:
++                    local_names.add(a.kwarg.arg)
++                # Visit defaults & kw_defaults for func_ast_calls/ext_events in their exact order,
++                # and full node.args for dep_events in AST field order.
++                for d in a.defaults:
++                    _walk_body_only(d)
++                for d in a.kw_defaults:
++                    if d is not None:
++                        _walk_body_only(d)
++                _walk_dep_only(a)
++                for stmt in node.body:
++                    _walk(stmt, True)
++                for dec in node.decorator_list:
++                    _walk_dep_only(dec)
++                if node.returns is not None:
++                    _walk_dep_only(node.returns)
++                return
++            _walk_dep_only(node)
++            return
++
++        if isinstance(node, _Name):
++            ctx = node.ctx
++            if isinstance(ctx, _Load):
++                nid = node.id
++                dep_events.append((0, nid))
++                if in_func_body and nid not in local_names:
++                    ext_events.append((0, nid))
++            elif in_func_body and isinstance(ctx, _Store):
++                local_names.add(node.id)
++            return
++
++        if isinstance(node, _Call):
++            chain = _extract_attr_chain(node.func)
++            if chain is not None:
++                dep_events.append((1, chain))
++                if in_func_body:
++                    func_ast_calls.append(chain)
++                    ext_events.append((1, chain))
++            _walk(node.func, in_func_body)
++            for arg in node.args:
++                _walk(arg, in_func_body)
++            for kw in node.keywords:
++                _walk(kw.value, in_func_body)
++            return
++
++        if in_func_body:
++            if isinstance(node, _Import):
++                for alias in node.names:
++                    local_names.add(alias.asname or alias.name.split(".")[0])
++                return
++            if isinstance(node, _ImportFrom):
++                for alias in node.names:
++                    local_names.add(alias.asname or alias.name)
++                return
++
++        for field in node._fields:
++            val = getattr(node, field, None)
++            if isinstance(val, _AST):
++                _walk(val, in_func_body)
++            elif isinstance(val, list):
++                for item in val:
++                    if isinstance(item, _AST):
++                        _walk(item, in_func_body)
++
++    def _walk_body_only(node):
++        if isinstance(node, _Name):
++            ctx = node.ctx
++            if isinstance(ctx, _Store):
++                local_names.add(node.id)
++            elif isinstance(ctx, _Load) and node.id not in local_names:
++                ext_events.append((0, node.id))
++            return
++        if isinstance(node, _Call):
++            chain = _extract_attr_chain(node.func)
++            if chain is not None:
++                func_ast_calls.append(chain)
++                ext_events.append((1, chain))
++            _walk_body_only(node.func)
++            for arg in node.args:
++                _walk_body_only(arg)
++            for kw in node.keywords:
++                _walk_body_only(kw.value)
++            return
++        for field in node._fields:
++            val = getattr(node, field, None)
++            if isinstance(val, _AST):
++                _walk_body_only(val)
++            elif isinstance(val, list):
++                for item in val:
++                    if isinstance(item, _AST):
++                        _walk_body_only(item)
++
++    def _walk_dep_only(node):
++        if isinstance(node, _Name):
++            if isinstance(node.ctx, _Load):
++                dep_events.append((0, node.id))
++            return
++        if isinstance(node, _Call):
++            chain = _extract_attr_chain(node.func)
++            if chain is not None:
++                dep_events.append((1, chain))
++            _walk_dep_only(node.func)
++            for arg in node.args:
++                _walk_dep_only(arg)
++            for kw in node.keywords:
++                _walk_dep_only(kw.value)
++            return
++        for field in node._fields:
++            val = getattr(node, field, None)
++            if isinstance(val, _AST):
++                _walk_dep_only(val)
++            elif isinstance(val, list):
++                for item in val:
++                    if isinstance(item, _AST):
++                        _walk_dep_only(item)
++
++    for stmt in tree.body:
++        _walk(stmt, True)
++
++    summary = _FuncAstSummary(
++        ast_dump=ast_dump_str,
++        func_ast_calls=tuple(func_ast_calls),
++        dep_events=tuple(dep_events),
++        ext_events=tuple(ext_events),
++    )
++    if code is not None:
++        _FUNC_AST_SUMMARY_CACHE[code] = summary
++    return summary
++
++
+ def create_cache_key_generator(func, signature, output_names, npu_mode):
+     """Initialize the native key generator once, without touching recording contexts."""
+     from axnn.dsl._native import _call
+     from axnn.dsl._native import _load
+     from axnn.dsl.util import DslTensor
+-    from axnn.yamain.command.version import commit
+-    from axnn.yamain.command.version import version
++
++    toolchain_version, toolchain_commit = _toolchain_version_and_commit()
+ 
+     parameters = tuple(
+         (
+@@ -140,8 +469,8 @@ def create_cache_key_generator(func, signature, output_names, npu_mode):
+         "axdsl-cache-v11",
+         collect_func_asts(func),
+         collect_dependency_versions(func),
+-        version(),
+-        commit(),
++        toolchain_version,
++        toolchain_commit,
+         tuple(signature.parameters),
+         output_names,
+         npu_mode,
+@@ -164,17 +493,6 @@ def collect_func_asts(func):
+     func_asts = []
+     internal_distributions = _module_distributions(func.__module__)
+ 
+-    def resolve_attribute(owner_func, node):
+-        if isinstance(node, ast.Name):
+-            return _resolve_closure_name(owner_func, node.id)
+-        if not isinstance(node, ast.Attribute):
+-            return None
+-
+-        owner = resolve_attribute(owner_func, node.value)
+-        if owner is None:
+-            return None
+-        return getattr(owner, node.attr, None)
+-
+     def add_func(target):
+         if not inspect.isfunction(target):
+             return
+@@ -187,36 +505,14 @@ def collect_func_asts(func):
+             return
+         seen.add(ident)
+ 
+-        try:
+-            source = inspect.getsource(target)
+-        except (OSError, TypeError):
++        summary = _get_func_ast_summary(target)
++        if summary is None:
+             return
+ 
+-        tree = ast.parse(textwrap.dedent(source))
+-        func_asts.append((ident, ast.dump(tree)))
+-        visit_calls(target, tree)
+-
+-    def visit_calls(owner_func, tree):
+-        class Visitor(ast.NodeVisitor):
+-            def visit_FunctionDef(self, node):
+-                for default in node.args.defaults:
+-                    self.visit(default)
+-                for default in node.args.kw_defaults:
+-                    if default is not None:
+-                        self.visit(default)
+-                for stmt in node.body:
+-                    self.visit(stmt)
+-
+-            def visit_Call(self, node):
+-                if isinstance(node.func, ast.Name):
+-                    callee = _resolve_closure_name(owner_func, node.func.id)
+-                    add_func(callee)
+-                elif isinstance(node.func, ast.Attribute):
+-                    callee = resolve_attribute(owner_func, node.func)
+-                    add_func(callee)
+-                self.generic_visit(node)
+-
+-        Visitor().visit(tree)
++        func_asts.append((ident, summary.ast_dump))
++        for root_name, attrs in summary.func_ast_calls:
++            callee = _resolve_chain(target, root_name, attrs)
++            add_func(callee)
+ 
+     add_func(func)
+     return func_asts
+@@ -232,17 +528,6 @@ def collect_dependency_versions(func):
+     dependency_versions = set()
+     internal_distributions = _module_distributions(func.__module__)
+ 
+-    def resolve_attribute(owner_func, node):
+-        if isinstance(node, ast.Name):
+-            return _resolve_closure_name(owner_func, node.id)
+-        if not isinstance(node, ast.Attribute):
+-            return None
+-
+-        owner = resolve_attribute(owner_func, node.value)
+-        if owner is None:
+-            return None
+-        return getattr(owner, node.attr, None)
+-
+     def add_dependency(value):
+         # Distribution 名称和 import 根模块可能不同，例如 ml-dtypes 和 ml_dtypes。
+         module_name = value.__name__ if isinstance(value, ModuleType) else getattr(value, "__module__", "")
+@@ -265,31 +550,19 @@ def collect_dependency_versions(func):
+             return
+         seen_funcs.add(ident)
+ 
+-        try:
+-            source = inspect.getsource(target)
+-        except (OSError, TypeError):
++        summary = _get_func_ast_summary(target)
++        if summary is None:
+             return
+ 
+-        tree = ast.parse(textwrap.dedent(source))
+-
+-        class Visitor(ast.NodeVisitor):
+-            def visit_Name(self, node):
+-                if isinstance(node.ctx, ast.Load):
+-                    value = _resolve_closure_name(target, node.id)
+-                    if value is not None:
+-                        add_dependency(value)
+-                self.generic_visit(node)
+-
+-            def visit_Call(self, node):
+-                if isinstance(node.func, ast.Name):
+-                    callee = _resolve_closure_name(target, node.func.id)
+-                    add_func(callee)
+-                elif isinstance(node.func, ast.Attribute):
+-                    callee = resolve_attribute(target, node.func)
+-                    add_func(callee)
+-                self.generic_visit(node)
+-
+-        Visitor().visit(tree)
++        for kind, payload in summary.dep_events:
++            if kind == 0:
++                value = _resolve_closure_name(target, payload)
++                if value is not None:
++                    add_dependency(value)
++            else:
++                root_name, attrs = payload
++                callee = _resolve_chain(target, root_name, attrs)
++                add_func(callee)
+ 
+     add_func(func)
+     return sorted(dependency_versions)
+@@ -308,17 +581,6 @@ def collect_external_var_refs(func):
+     missing = object()
+     internal_distributions = _module_distributions(func.__module__)
+ 
+-    def resolve_attribute(owner_func, node):
+-        if isinstance(node, ast.Name):
+-            return _resolve_closure_name(owner_func, node.id, missing)
+-        if not isinstance(node, ast.Attribute):
+-            return None
+-
+-        owner = resolve_attribute(owner_func, node.value)
+-        if owner is None or owner is missing:
+-            return None
+-        return getattr(owner, node.attr, None)
+-
+     def add_external_var(owner_func, name):
+         value = _resolve_closure_name(owner_func, name, missing)
+         if (
+@@ -346,60 +608,17 @@ def collect_external_var_refs(func):
+             return
+         seen_funcs.add(ident)
+ 
+-        try:
+-            source = inspect.getsource(target)
+-        except (OSError, TypeError):
++        summary = _get_func_ast_summary(target)
++        if summary is None:
+             return
+ 
+-        tree = ast.parse(textwrap.dedent(source))
+-        visit_func(target, tree)
+-
+-    def visit_func(owner_func, tree):
+-        class Visitor(ast.NodeVisitor):
+-            def __init__(self):
+-                self.local_names = set(dir(builtins))
+-
+-            def visit_FunctionDef(self, node):
+-                self.local_names.add(node.name)
+-                for arg in list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs):
+-                    self.local_names.add(arg.arg)
+-                if node.args.vararg is not None:
+-                    self.local_names.add(node.args.vararg.arg)
+-                if node.args.kwarg is not None:
+-                    self.local_names.add(node.args.kwarg.arg)
+-
+-                for default in node.args.defaults:
+-                    self.visit(default)
+-                for default in node.args.kw_defaults:
+-                    if default is not None:
+-                        self.visit(default)
+-                for stmt in node.body:
+-                    self.visit(stmt)
+-
+-            def visit_Import(self, node):
+-                for alias in node.names:
+-                    self.local_names.add(alias.asname or alias.name.split(".")[0])
+-
+-            def visit_ImportFrom(self, node):
+-                for alias in node.names:
+-                    self.local_names.add(alias.asname or alias.name)
+-
+-            def visit_Name(self, node):
+-                if isinstance(node.ctx, ast.Store):
+-                    self.local_names.add(node.id)
+-                elif isinstance(node.ctx, ast.Load) and node.id not in self.local_names:
+-                    add_external_var(owner_func, node.id)
+-
+-            def visit_Call(self, node):
+-                if isinstance(node.func, ast.Name):
+-                    callee = _resolve_closure_name(owner_func, node.func.id, missing)
+-                    add_func(callee)
+-                elif isinstance(node.func, ast.Attribute):
+-                    callee = resolve_attribute(owner_func, node.func)
+-                    add_func(callee)
+-                self.generic_visit(node)
+-
+-        Visitor().visit(tree)
++        for kind, payload in summary.ext_events:
++            if kind == 0:
++                add_external_var(target, payload)
++            else:
++                root_name, attrs = payload
++                callee = _resolve_chain(target, root_name, attrs, missing)
++                add_func(callee)
+ 
+     add_func(func)
+     return external_var_refs
+@@ -477,10 +696,15 @@ def _normalize_callable(value):
+             return ("callable", module_name, qualname, "version", version)
+ 
+     source_target = value if inspect.isroutine(value) or inspect.isclass(value) else type(value)
++    # Unwrap bound methods to their function object so unhashable instances stay cacheable.
++    source_target = getattr(source_target, "__func__", source_target)
+     try:
+-        source = textwrap.dedent(inspect.getsource(source_target)).encode()
+-    except (OSError, TypeError):
+-        source = _module_file_contents(module_name)
++        source = _callable_source_bytes(source_target, module_name)
++    except TypeError:
++        try:
++            source = textwrap.dedent(inspect.getsource(source_target)).encode()
++        except (OSError, TypeError):
++            source = _module_file_contents(module_name)
+ 
+     if source is not None:
+         return ("callable", module_name, qualname, "source", source)
+@@ -491,6 +715,15 @@ def _normalize_callable(value):
+     raise TypeError(f"cannot build a stable cache key for callable {module_name}.{qualname}")
+ 
+ 
++@functools.lru_cache(maxsize=1024)
++def _callable_source_bytes(source_target, module_name):
++    """Cache callable/class source bytes across launches to avoid repeated inspect.getsource AST scans."""
++    try:
++        return textwrap.dedent(inspect.getsource(source_target)).encode()
++    except (OSError, TypeError):
++        return _module_file_contents(module_name)
++
++
+ @functools.cache
+ def _module_version(module_name):
+     """在模块存在版本信息时返回稳定的版本标识。"""
+@@ -535,3 +768,32 @@ def _module_file_contents(module_name):
+             return module_file.read()
+     except OSError:
+         return None
++
++
++def clear_ast_caches():
++    """Drop parsed-module and function-AST caches to keep resident RAM bounded."""
++    _MODULE_AST_INDEX_CACHE.clear()
++    _FUNC_AST_SUMMARY_CACHE.clear()
++
++
++def warmup_dsl_cache_metadata(extra_builders=()):
++    """Pre-warm importlib metadata, toolchain version/commit, and Builder cache metadata.
++
++    Moves the one-time ~3-4s importlib.metadata / AST fingerprinting overhead
++    from the first inference request into server startup, then clears transient
++    AST caches so zero extra RAM stays resident.
++    """
++    _distributions_by_module()
++    _toolchain_dependencies()
++    try:
++        _toolchain_version_and_commit()
++    except Exception:
++        pass
++    for builder in extra_builders:
++        init_fn = getattr(builder, "_initialize_cache_metadata", None)
++        if callable(init_fn):
++            try:
++                init_fn()
++            except Exception:
++                pass
++    clear_ast_caches()
+diff --git a/axnn/axnn/opset/tiler_reg.py b/axnn/axnn/opset/tiler_reg.py
+index 15324941a8..1eb92bcafb 100644
+--- a/axnn/axnn/opset/tiler_reg.py
++++ b/axnn/axnn/opset/tiler_reg.py
+@@ -15,7 +15,6 @@ from axnn.opset.exceptions import TileFailException
+ from axnn.opset.slice_receptive_fields import *
+ from axnn.opset.tiler_def import get_tiler
+ 
+-
+ GATHER_TILE_MIN_BYTES = 32 * 1024
+ 
+ 
+@@ -253,6 +252,38 @@ def reduce_add_div_shape_inference(
+     }, {"r": dst_slices}
+ 
+ 
++def reduce_max_sub_get_atomic_dims(
++    attrs: Attrs, inputs_spec: typing.Dict[str, tensor.Tensor], outputs_spec: typing.Dict[str, tensor.Tensor]
++) -> typing.Dict[int, int]:
++    del attrs, inputs_spec, outputs_spec
++    # reduce_max_sub reduces along the last dimension; outer dimensions are independent
++    # and can be tiled across DAU0..DAU3 while keeping the last dimension atomic.
++    return {-1: -1}
++
++
++def reduce_max_sub_shape_inference(
++    attrs: Attrs,
++    dst_slices: typing.Tuple[slice, ...],
++    inputs_spec: typing.Dict[str, tensor.Tensor],
++    outputs_spec: typing.Dict[str, tensor.Tensor],
++):
++    del attrs
++    last_slice = dst_slices[-1]
++    last_start = last_slice.start or 0
++    last_stop = last_slice.stop if last_slice.stop is not None else outputs_spec["r"].shape[-1]
++    assert (last_start, last_stop) == (
++        0,
++        outputs_spec["r"].shape[-1],
++    ), f"reduce_max_sub cannot split last dim: {dst_slices[-1]} vs {outputs_spec['r'].shape[-1]}"
++    x_slices = list(dst_slices)
++    # Preserve full x.shape[-1] in case x is a narrower last-dim slice of y (e.g. causal slice).
++    x_slices[-1] = slice(0, inputs_spec["x"].shape[-1])
++    return (
++        {"x": tuple(x_slices), "y": tuple(dst_slices)},
++        {"r": tuple(dst_slices)},
++    )
++
++
+ def exp_sum_get_atomic_dims(
+     attrs: Attrs, inputs_spec: typing.Dict[str, tensor.Tensor], outputs_spec: typing.Dict[str, tensor.Tensor]
+ ) -> typing.Dict[int, int]:
+@@ -2379,6 +2410,14 @@ if os.getenv("DISABLE_RESHAPE_TILER") is None:
+     .setSplitFunc(elemwise_split_func)
+     .register()
+ )
++(
++    tiler_def.OpTiler("reduce_max_sub")
++    .setShapeInference(reduce_max_sub_shape_inference)
++    .setAttrsInference(identity_attrs_inference)
++    .setGetAtomicDims(reduce_max_sub_get_atomic_dims)
++    .setSplitFunc(unlimited_split_func)
++    .register()
++)
+ (
+     tiler_def.OpTiler("AxReduceAbsMax")
+     .setShapeInference(reduce_shape_inference)

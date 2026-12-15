@@ -779,3 +779,147 @@ def run_ltx25_dense_attention(
                 _DENSE_ATTN_KERNEL[(core_num,), core_num](pad_q, k_blk, v_blk, kv_mask_dev, pad_o)
                 out[b, q0:q1].copy_(pad_o[:valid])
     return out
+
+
+# ---------------------------------------------------------------------------
+# 9. 4-Core AX8860 NPU Small-M BF16 Linear (with optional fused input SiLU)
+#    Used by Stage 2 AdaLayerNormSingle (M=1, K in {256, 2048, 4096}, N up to 36864)
+#    so AdaLN weights stay resident in CMM weight_arena without copying to CPU.
+# ---------------------------------------------------------------------------
+_SMALL_M_BF16_LINEAR_KERNEL = None
+SMALL_M_LINEAR_M_CHUNK = 16
+SMALL_M_LINEAR_N_CHUNK = 2048
+
+
+def _build_small_m_bf16_linear_kernel():
+    import axnn.dsl as ax
+
+    @ax.builder(run_mode=ax.RunMode.BRUN, **_cache_kwargs())
+    def ltx25_bf16_small_m_linear_kernel(a, w, bias, has_bias, apply_silu_in, output):
+        # a:      [M_CHUNK, K] bf16
+        # w:      [N_CHUNK, K] bf16
+        # bias:   [N_CHUNK] bf16
+        # output: [M_CHUNK, N_CHUNK] bf16
+        core_num = ax.num_programs(0)
+        core_id = ax.program_id(0)
+        rows = a.shape[0]
+        k_dim = a.shape[1]
+        oc = w.shape[0]
+
+        oc_per_core = oc // core_num
+        oc_start = core_id * oc_per_core
+        oc_end = oc_start + oc_per_core
+
+        b_tile = ax.dsl.load(bias[oc_start:oc_end]).reshape(1, oc_per_core) if has_bias else None
+
+        # Keep each OCM tile <= ~0.6 MiB per core (512 x 512 bf16 = 512 KiB).
+        k_tile = 512
+        acc = ax.dsl.zeros((rows, oc_per_core), dtype=ax.fp32)
+        for k_start in range(0, k_dim, k_tile):
+            k_end = min(k_dim, k_start + k_tile)
+            a_sub = ax.dsl.load(a[:, k_start:k_end])
+            if apply_silu_in:
+                a_sub = ax.dsl.silu(a_sub, output_dtype=ax.bf16)
+            w_sub = ax.dsl.load(w[oc_start:oc_end, k_start:k_end])
+            part = ax.dsl.matmul(a_sub, w_sub, transposed=True, output_dtype=ax.fp32)
+            acc = ax.dsl.add(acc, part, output_dtype=ax.fp32)
+        y_bf16 = ax.dsl.cast(acc, dtype=ax.bf16)
+        if b_tile is not None:
+            y_bf16 = ax.dsl.add(y_bf16, b_tile, output_dtype=ax.bf16)
+        ax.dsl.store(r=output[:, oc_start:oc_end], x=y_bf16)
+        return output
+
+    return ltx25_bf16_small_m_linear_kernel
+
+
+def run_ltx25_bf16_small_m_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    *,
+    apply_silu_in: bool = False,
+    core_num: int = 4,
+    m_chunk: int = SMALL_M_LINEAR_M_CHUNK,
+    n_chunk: int = SMALL_M_LINEAR_N_CHUNK,
+) -> torch.Tensor:
+    """Compute ``linear(silu(x) if apply_silu_in else x, weight, bias)`` on AX8860 NPU.
+
+    Tiles output channels in fixed ``n_chunk`` (default 2048) slices so large AdaLN
+    projections (e.g. ``4096 -> 36864``) stay well within AX8860 OCM limits and share
+    a single compiled BRUN kernel per ``(m_chunk, K, n_chunk, apply_silu_in)``.
+    """
+    orig_shape = x.shape
+    k_dim = int(orig_shape[-1])
+    oc = int(weight.shape[0])
+    if x.device.type != "axera":
+        x_in = F.silu(x) if apply_silu_in else x
+        w = weight.to(device=x_in.device, dtype=x_in.dtype)
+        b = bias.to(device=x_in.device, dtype=x_in.dtype) if bias is not None else None
+        return F.linear(x_in, w, b)
+
+    if n_chunk % core_num != 0 or n_chunk < core_num:
+        raise ValueError(f"n_chunk ({n_chunk}) must be a positive multiple of core_num ({core_num})")
+
+    global _SMALL_M_BF16_LINEAR_KERNEL
+    if _SMALL_M_BF16_LINEAR_KERNEL is None:
+        _SMALL_M_BF16_LINEAR_KERNEL = _build_small_m_bf16_linear_kernel()
+    from sgl_kernel_axera.runtime import ensure_brun_session
+
+    ensure_brun_session()
+    dev = x.device
+    a_2d = x.to(dtype=torch.bfloat16).reshape(-1, k_dim).contiguous()
+    w_2d = weight.to(device=dev, dtype=torch.bfloat16).contiguous()
+    has_bias = bias is not None
+    b_1d = (
+        bias.to(device=dev, dtype=torch.bfloat16).contiguous()
+        if has_bias
+        else torch.zeros((oc,), device=dev, dtype=torch.bfloat16)
+    )
+
+    total_rows = int(a_2d.shape[0])
+    out_2d = torch.empty((total_rows, oc), device=dev, dtype=torch.bfloat16)
+    pad_a = None
+    pad_w = None
+    pad_b = None
+    out_buf = torch.empty((m_chunk, n_chunk), device=dev, dtype=torch.bfloat16)
+
+    for m_start in range(0, total_rows, m_chunk):
+        m_end = min(total_rows, m_start + m_chunk)
+        valid_m = m_end - m_start
+        if valid_m == m_chunk:
+            a_chunk = a_2d[m_start:m_end]
+        else:
+            if pad_a is None:
+                pad_a = torch.zeros((m_chunk, k_dim), device=dev, dtype=torch.bfloat16)
+            pad_a[:valid_m].copy_(a_2d[m_start:m_end])
+            pad_a[valid_m:].zero_()
+            a_chunk = pad_a
+
+        for n_start in range(0, oc, n_chunk):
+            n_end = min(oc, n_start + n_chunk)
+            valid_n = n_end - n_start
+            if valid_n == n_chunk:
+                w_chunk = w_2d[n_start:n_end]
+                b_chunk = b_1d[n_start:n_end]
+            else:
+                if pad_w is None:
+                    pad_w = torch.zeros((n_chunk, k_dim), device=dev, dtype=torch.bfloat16)
+                    pad_b = torch.zeros((n_chunk,), device=dev, dtype=torch.bfloat16)
+                pad_w[:valid_n].copy_(w_2d[n_start:n_end])
+                pad_w[valid_n:].zero_()
+                pad_b[:valid_n].copy_(b_1d[n_start:n_end])
+                pad_b[valid_n:].zero_()
+                w_chunk = pad_w
+                b_chunk = pad_b
+
+            _SMALL_M_BF16_LINEAR_KERNEL[(core_num,), core_num](
+                a_chunk,
+                w_chunk,
+                b_chunk,
+                has_bias,
+                apply_silu_in,
+                out_buf,
+            )
+            out_2d[m_start:m_end, n_start:n_end].copy_(out_buf[:valid_m, :valid_n])
+
+    return out_2d.view(*orig_shape[:-1], oc)

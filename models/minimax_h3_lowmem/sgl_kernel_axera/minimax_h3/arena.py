@@ -379,6 +379,9 @@ def ensure_h3_arenas(*, device: str | torch.device = "axera") -> tuple[CmmArena 
         weight = CmmArena("h3-weight", weight_bytes, device=device, min_slab_bytes=weight_min)
         activation = CmmArena("h3-activation", act_bytes, device=device, min_slab_bytes=act_min)
         weight.verify_interior_pointers()
+        from .cmm_weights import register_arena_slabs
+
+        register_arena_slabs(weight, prefault=True)
         weight.set_persistent_mark()
         persist_bytes = _persist_bytes_for(act_bytes)
         if persist_bytes > 0:

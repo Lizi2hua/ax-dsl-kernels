@@ -1,3 +1,4 @@
 repo: git@git-ext.axera-tech.com:npu/npu-codebase.git
 branch: feat/h3-e2e
 commit: 007b9132ab17bb1671b1dadf65ccfd2bd7767105
+shared_stage1_cmm_io_synced_to: feat/h3-staging-2stage (commit: 6b5201be4f069fa96966c54a9c6ddd64a991bdca)

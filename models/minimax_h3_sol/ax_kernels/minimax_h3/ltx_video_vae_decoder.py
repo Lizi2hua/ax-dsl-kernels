@@ -23,8 +23,8 @@ assertions enabled (never ``python -O``).
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+import os
 from typing import Optional, Sequence
 
 import torch
@@ -43,6 +43,7 @@ from .norm3d_common import _row_shard
 from .norm3d_common import _scalar_i32
 from .norm3d_common import _select_row_tile
 from .norm3d_common import _uniform_range_split
+from .norm3d_common import _uniform_range_unroll
 from .norm3d_common import ocm_pixelnorm
 from .norm3d_common import run_groupnorm_ndhwc
 from .norm3d_common import run_pixelnorm_ndhwc
@@ -136,7 +137,9 @@ def ltx_vae_pixelnorm_mod_silu_kernel(x, scale, shift, output, eps, apply_silu, 
             ax.dsl.select_scatter(out_tile, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx, start, stop, step, body, output)
+        ax.dsl.range(
+            idx, start, stop, step, body, output, unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num)
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -187,7 +190,9 @@ def ltx_vae_repeat_residual_add_kernel(main, skip_base, output, num_repeat, row_
             ax.dsl.select_scatter(out_tile, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx, start, stop, step, body, output)
+        ax.dsl.range(
+            idx, start, stop, step, body, output, unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num)
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -195,6 +200,143 @@ def ltx_vae_repeat_residual_add_kernel(main, skip_base, output, num_repeat, row_
         out_tile = _apply_tile(ax.dsl.load(main[r0:r1, :]), ax.dsl.load(skip_base[r0:r1, :]))
         ax.dsl.store(out_tile, r=output[r0:r1, :])
     return output
+
+
+@ax.builder(
+    run_mode=ax.RunMode(os.environ.get("RUN_MODE", "CRUN")),
+    dump_path=os.environ.get("MINIMAX_H3_LTX_VAE_BLEND_RGB24_DUMP_PATH", "/tmp/minimax_h3_ltx_vae_blend_rgb24"),
+    dump_dsl_perf=bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
+    enable_cache=not bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
+)
+def ltx_vae_blend_to_rgb24_kernel(prev_tail, cur_head, weights_f32, out_u8, row_tile):
+    """4-core temporal overlap blend + ``[-1, 1] -> [0, 255]`` UINT8 RGB24 conversion.
+
+    Inputs:
+    * ``prev_tail``: ``[O, H, W3]`` BF16
+    * ``cur_head``: ``[O, H, W3]`` BF16
+    * ``weights_f32``: ``[O]`` FP32
+    Output:
+    * ``out_u8``: ``[O, H, W3]`` UINT8
+    """
+    core_id = ax.program_id(0)
+    core_num = ax.num_programs(0)
+    assert len(prev_tail.shape) == 3 and prev_tail.shape == cur_head.shape and prev_tail.shape == out_u8.shape
+    assert prev_tail.dtype == ax.bf16 and cur_head.dtype == ax.bf16
+    assert weights_f32.dtype == ax.fp32 and out_u8.dtype == ax.uint8
+    o, h, w3 = prev_tail.shape
+    assert weights_f32.shape == (o,)
+
+    h_start, local_h = _row_shard(h, core_id, core_num)
+    if local_h == 0:
+        return out_u8
+
+    one_f32 = ax.dsl.full((1,), dtype=ax.fp32, fill_value=1.0)
+    scale_f32 = ax.dsl.full((1,), dtype=ax.fp32, fill_value=127.5)
+    w_all = [ax.dsl.load(weights_f32[i : i + 1]) for i in range(o)]
+    omw_all = [ax.dsl.sub(one_f32, w_all[i], output_dtype=ax.fp32) for i in range(o)]
+
+    def _blend_tile(prev_tile, cur_tile, o_idx):
+        prev_f32 = ax.dsl.cast(prev_tile, dtype=ax.fp32)
+        cur_f32 = ax.dsl.cast(cur_tile, dtype=ax.fp32)
+        p_term = ax.dsl.mul(prev_f32, omw_all[o_idx], output_dtype=ax.fp32)
+        c_term = ax.dsl.mul(cur_f32, w_all[o_idx], output_dtype=ax.fp32)
+        val = ax.dsl.add(p_term, c_term, output_dtype=ax.fp32)
+        shifted = ax.dsl.add(val, one_f32, output_dtype=ax.fp32)
+        scaled = ax.dsl.mul(shifted, scale_f32, output_dtype=ax.fp32)
+        clipped = ax.dsl.clip(scaled, min=0.0, max=255.0)
+        return ax.dsl.cast(clipped, dtype=ax.uint8, output_rounding=1)
+
+    prev_2d = prev_tail.reshape(o * h, w3)
+    cur_2d = cur_head.reshape(o * h, w3)
+    out_2d = out_u8.reshape(o * h, w3)
+
+    emit_range, full_tiles, tail_rows = _uniform_range_split(h, local_h, row_tile, core_num)
+    if emit_range:
+        idx = _scalar_i32(0, "bl_idx")
+        start = _scalar_i32(0, "bl_start")
+        stop = _scalar_i32(full_tiles, "bl_stop")
+        step = _scalar_i32(1, "bl_step")
+
+        def body(tile_idx, out_2d):
+            for o_idx in range(o):
+                rows = _range_row_indices(
+                    tile_idx, row_start=o_idx * h + h_start, row_tile=row_tile, prefix=f"bl_{o_idx}"
+                )
+                p_tile = ax.dsl.index_select(prev_2d, rows, dim=0)
+                c_tile = ax.dsl.index_select(cur_2d, rows, dim=0)
+                u8 = _blend_tile(p_tile, c_tile, o_idx)
+                ax.dsl.select_scatter(u8, rows, dim=0, r=out_2d)
+            return out_2d
+
+        ax.dsl.range(idx, start, stop, step, body, out_2d)
+
+    if tail_rows > 0:
+        h0 = h_start + full_tiles * row_tile
+        h1 = h0 + tail_rows
+        for o_idx in range(o):
+            p_tile = ax.dsl.load(prev_tail[o_idx : o_idx + 1, h0:h1, :])
+            c_tile = ax.dsl.load(cur_head[o_idx : o_idx + 1, h0:h1, :])
+            u8 = _blend_tile(p_tile, c_tile, o_idx)
+            ax.dsl.store(u8, r=out_u8[o_idx : o_idx + 1, h0:h1, :])
+    return out_u8
+
+
+@ax.builder(
+    run_mode=ax.RunMode(os.environ.get("RUN_MODE", "CRUN")),
+    dump_path=os.environ.get("MINIMAX_H3_LTX_VAE_BF16_RGB24_DUMP_PATH", "/tmp/minimax_h3_ltx_vae_bf16_rgb24"),
+    dump_dsl_perf=bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
+    enable_cache=not bool(int(os.environ.get("DUMP_DSL_PERF", 0))),
+)
+def ltx_vae_bf16_to_rgb24_kernel(x_bf16, out_u8, row_tile):
+    """4-core ``ax.dsl.range`` BF16 ``[-1, 1] -> [0, 255]`` UINT8 RGB24 conversion.
+
+    Inputs:
+    * ``x_bf16``: ``[rows, W3]`` BF16 (``rows = T * H``, ``W3 = W * 3``)
+    Output:
+    * ``out_u8``: ``[rows, W3]`` UINT8
+    """
+    core_id = ax.program_id(0)
+    core_num = ax.num_programs(0)
+    assert len(x_bf16.shape) == 2 and x_bf16.shape == out_u8.shape
+    assert x_bf16.dtype == ax.bf16 and out_u8.dtype == ax.uint8
+    total_rows, _ = x_bf16.shape
+
+    row_start, local_rows = _row_shard(total_rows, core_id, core_num)
+    if local_rows == 0:
+        return out_u8
+
+    one_f32 = ax.dsl.full((1,), dtype=ax.fp32, fill_value=1.0)
+    scale_f32 = ax.dsl.full((1,), dtype=ax.fp32, fill_value=127.5)
+
+    def _apply_tile(tile_bf16):
+        x_f32 = ax.dsl.cast(tile_bf16, dtype=ax.fp32)
+        shifted = ax.dsl.add(x_f32, one_f32, output_dtype=ax.fp32)
+        scaled = ax.dsl.mul(shifted, scale_f32, output_dtype=ax.fp32)
+        clipped = ax.dsl.clip(scaled, min=0.0, max=255.0)
+        return ax.dsl.cast(clipped, dtype=ax.uint8, output_rounding=1)
+
+    emit_range, full_tiles, tail_rows = _uniform_range_split(total_rows, local_rows, row_tile, core_num)
+    if emit_range:
+        idx = _scalar_i32(0, "rgb_idx")
+        start = _scalar_i32(0, "rgb_start")
+        stop = _scalar_i32(full_tiles, "rgb_stop")
+        step = _scalar_i32(1, "rgb_step")
+
+        def body(tile_idx, out_u8):
+            rows = _range_row_indices(tile_idx, row_start=row_start, row_tile=row_tile, prefix="rgb")
+            tile = ax.dsl.index_select(x_bf16, rows, dim=0)
+            u8 = _apply_tile(tile)
+            ax.dsl.select_scatter(u8, rows, dim=0, r=out_u8)
+            return out_u8
+
+        ax.dsl.range(idx, start, stop, step, body, out_u8)
+
+    if tail_rows > 0:
+        r0 = row_start + full_tiles * row_tile
+        r1 = r0 + tail_rows
+        u8 = _apply_tile(ax.dsl.load(x_bf16[r0:r1, :]))
+        ax.dsl.store(u8, r=out_u8[r0:r1, :])
+    return out_u8
 
 
 @dataclass
@@ -301,6 +443,102 @@ def run_ltx_vae_pixelnorm_mod_silu(
         float(eps),
         bool(apply_silu),
         int(row_tile),
+    )
+    return out
+
+
+def _select_rgb24_row_tile(
+    total_rows: int, w3: int, core_num: int, bytes_per_elem: int, requested: Optional[int]
+) -> int:
+    if requested is not None:
+        if requested <= 0:
+            raise ValueError(f"row_tile must be positive, got {requested}")
+        return int(requested)
+    max_rows_by_ocm = max(1, (1024 * 1024) // max(w3 * bytes_per_elem, 1))
+    local_max = max(1, (total_rows + core_num - 1) // core_num)
+    return max(1, min(64, max_rows_by_ocm, local_max))
+
+
+def run_ltx_vae_blend_to_rgb24(
+    prev_tail: torch.Tensor,
+    cur_head: torch.Tensor,
+    weights_f32: torch.Tensor,
+    *,
+    core_num: int = 4,
+    row_tile: Optional[int] = None,
+    output: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Launch 4-core NPU overlap blend + BF16 ``[-1, 1] -> [0, 255]`` UINT8 RGB24 conversion.
+
+    Accepts ``[O, H, W, 3]`` or ``[1, O, H, W, 3]`` BF16 tensors and ``[O]`` FP32 weights,
+    and returns ``[O, H, W, 3]`` ``torch.uint8`` on the same device.
+    """
+    if core_num <= 0:
+        raise ValueError("core_num must be positive")
+    p = prev_tail[0] if prev_tail.ndim == 5 and prev_tail.shape[0] == 1 else prev_tail
+    c = cur_head[0] if cur_head.ndim == 5 and cur_head.shape[0] == 1 else cur_head
+    if p.ndim != 4 or p.shape[-1] != 3 or p.dtype != torch.bfloat16:
+        raise ValueError(
+            f"prev_tail must be BF16 [O,H,W,3] or [1,O,H,W,3], got {tuple(prev_tail.shape)} {prev_tail.dtype}"
+        )
+    if c.ndim != 4 or c.shape != p.shape or c.dtype != torch.bfloat16:
+        raise ValueError(
+            f"cur_head must match prev_tail BF16 {tuple(p.shape)}, got {tuple(cur_head.shape)} {cur_head.dtype}"
+        )
+    o, h, w, _ = p.shape
+    if weights_f32.ndim != 1 or weights_f32.shape[0] != o:
+        raise ValueError(f"weights_f32 must have shape ({o},), got {tuple(weights_f32.shape)}")
+    p_c = p.contiguous()
+    c_c = c.contiguous()
+    w_c = weights_f32.to(device=p_c.device, dtype=torch.float32).contiguous()
+    out = torch.empty((o, h, w, 3), dtype=torch.uint8, device=p_c.device) if output is None else output
+    if out.shape != (o, h, w, 3) or out.dtype != torch.uint8 or not out.is_contiguous():
+        raise ValueError(f"output must be contiguous uint8 {(o, h, w, 3)}, got {tuple(out.shape)} {out.dtype}")
+    _check_same_device(p_c, cur_head=c_c, weights_f32=w_c, output=out)
+    w3 = w * 3
+    tile = _select_rgb24_row_tile(h, w3, core_num, 16, row_tile)
+    ensure_brun_session()
+    ltx_vae_blend_to_rgb24_kernel[core_num](
+        p_c.reshape(o, h, w3),
+        c_c.reshape(o, h, w3),
+        w_c,
+        out.reshape(o, h, w3),
+        int(tile),
+    )
+    return out
+
+
+def run_ltx_vae_bf16_to_rgb24(
+    x_bf16: torch.Tensor,
+    *,
+    core_num: int = 4,
+    row_tile: Optional[int] = None,
+    output: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Launch 4-core NPU BF16 ``[-1, 1] -> [0, 255]`` UINT8 RGB24 conversion.
+
+    Accepts ``[T, H, W, 3]`` or ``[1, T, H, W, 3]`` BF16 and returns ``[T, H, W, 3]``
+    ``torch.uint8`` on the same device.
+    """
+    if core_num <= 0:
+        raise ValueError("core_num must be positive")
+    x = x_bf16[0] if x_bf16.ndim == 5 and x_bf16.shape[0] == 1 else x_bf16
+    if x.ndim != 4 or x.shape[-1] != 3 or x.dtype != torch.bfloat16:
+        raise ValueError(f"x_bf16 must be BF16 [T,H,W,3] or [1,T,H,W,3], got {tuple(x_bf16.shape)} {x_bf16.dtype}")
+    t, h, w, _ = x.shape
+    x_c = x.contiguous()
+    out = torch.empty((t, h, w, 3), dtype=torch.uint8, device=x_c.device) if output is None else output
+    if out.shape != (t, h, w, 3) or out.dtype != torch.uint8 or not out.is_contiguous():
+        raise ValueError(f"output must be contiguous uint8 {(t, h, w, 3)}, got {tuple(out.shape)} {out.dtype}")
+    _check_same_device(x_c, output=out)
+    rows = t * h
+    w3 = w * 3
+    tile = _select_rgb24_row_tile(rows, w3, core_num, 12, row_tile)
+    ensure_brun_session()
+    ltx_vae_bf16_to_rgb24_kernel[core_num](
+        x_c.reshape(rows, w3),
+        out.reshape(rows, w3),
+        int(tile),
     )
     return out
 
@@ -482,8 +720,8 @@ def run_ltx_vae_depth_to_space_upsample(
 def run_ltx_conv_video_decoder(
     latent_ndhwc: torch.Tensor,
     *,
-    std_of_means: torch.Tensor,
-    mean_of_means: torch.Tensor,
+    std_of_means: Optional[torch.Tensor] = None,
+    mean_of_means: Optional[torch.Tensor] = None,
     conv_in_weight: torch.Tensor,
     conv_in_bias: torch.Tensor,
     up_blocks: Sequence[LtxVaeResnetBlockWeights | LtxVaeDepthToSpaceWeights],
@@ -499,17 +737,21 @@ def run_ltx_conv_video_decoder(
     num_groups: int = 32,
     spatial_pad_mode: str = "reflect",
     core_num: int = 4,
+    skip_unpatchify: bool = False,
 ) -> torch.Tensor:
     """Execute one tile/full pass of LTX ``ConvVideoDecoder`` in ``NDHWC``."""
     pad, t_mode = _vae_conv_pad_spec(causal)
     # 1. PerChannelStatistics.un_normalize: x * std_of_means + mean_of_means
-    h = run_h3_upscaler_norm_denorm(
-        latent_ndhwc,
-        mean_of_means.to(dtype=torch.bfloat16, device=latent_ndhwc.device),
-        std_of_means.to(dtype=torch.bfloat16, device=latent_ndhwc.device),
-        denormalize=True,
-        core_num=core_num,
-    )
+    if std_of_means is not None and mean_of_means is not None:
+        h = run_h3_upscaler_norm_denorm(
+            latent_ndhwc,
+            mean_of_means.to(dtype=torch.bfloat16, device=latent_ndhwc.device),
+            std_of_means.to(dtype=torch.bfloat16, device=latent_ndhwc.device),
+            denormalize=True,
+            core_num=core_num,
+        )
+    else:
+        h = latent_ndhwc
     # 2. conv_in
     h = run_conv3d_ndhwc(
         h,
@@ -565,6 +807,8 @@ def run_ltx_conv_video_decoder(
         core_num=core_num,
     )
     # 5. Direct-NDHWC unpatchify -> [1, F, H, W, 3]
+    if skip_unpatchify:
+        return h
     return run_ltx_vae_unpatchify_ndhwc(h, patch_size_hw=patch_size_hw, core_num=core_num)
 
 

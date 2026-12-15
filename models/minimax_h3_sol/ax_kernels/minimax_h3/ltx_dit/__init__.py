@@ -19,10 +19,13 @@ from .dense_attn import ltx_dense_attention_kernel
 from .dense_attn import ltx_kv_proj_norm_rope_kernel
 from .dense_attn import ltx_q_proj_norm_rope_kernel
 from .dense_attn import ltx_q_proj_norm_rope_mod_kernel
+from .dense_attn import ltx_qkv_sol_repack_kernel
+from .dense_attn import ltx_qkv_sol_repack_mod_kernel
 from .dense_attn import run_ltx_attn_out_post
 from .dense_attn import run_ltx_dense_attention
 from .dense_attn import run_ltx_kv_proj
 from .dense_attn import run_ltx_q_proj
+from .dense_attn import run_ltx_qkv_sol_repack
 from .ffn import LTX_FFN_CHUNK_TOKENS
 from .ffn import ltx_ffn_kernel
 from .ffn import run_ltx_ffn
@@ -36,6 +39,7 @@ from .sol_attn import ltx_sol_attn_chunk_repack_kernel
 from .sol_attn import ltx_sol_attn_forward_kernel
 from .sol_attn import ltx_sol_attn_stats_thresh_kernel
 from .sol_attn import run_ltx_sol_attn
+from .sol_attn import run_ltx_sol_attn_prepacked
 
 __all__ = [
     "Bf16LoRAWeight",
@@ -61,6 +65,8 @@ __all__ = [
     "ltx_patchify_proj_kernel",
     "ltx_q_proj_norm_rope_kernel",
     "ltx_q_proj_norm_rope_mod_kernel",
+    "ltx_qkv_sol_repack_kernel",
+    "ltx_qkv_sol_repack_mod_kernel",
     "ltx_sol_attn_chunk_repack_kernel",
     "ltx_sol_attn_forward_kernel",
     "ltx_sol_attn_stats_thresh_kernel",
@@ -73,5 +79,7 @@ __all__ = [
     "run_ltx_kv_proj",
     "run_ltx_patchify_proj",
     "run_ltx_q_proj",
+    "run_ltx_qkv_sol_repack",
     "run_ltx_sol_attn",
+    "run_ltx_sol_attn_prepacked",
 ]

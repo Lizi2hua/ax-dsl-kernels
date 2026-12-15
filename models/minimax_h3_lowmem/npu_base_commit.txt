@@ -1,3 +1,3 @@
 repo: git@git-ext.axera-tech.com:npu/npu-codebase.git
 primary_branch: feat/h3-staging (commit: 80413cfd13256cb510211d8f8a9f5e8aea6ea85d)
-unified_arena_pingpong_from: feat/h3-staging-2stage (commit: cab3e43591f2597886bad3d9c34d863079a516d5)
+synced_to: feat/h3-staging-2stage (commit: 6b5201be4f069fa96966c54a9c6ddd64a991bdca)

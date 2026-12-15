@@ -19,14 +19,14 @@ run with assertions enabled (never ``python -O``).
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
+import os
 from typing import Sequence
 
+from ax_kernels.utils.activation import silu_gate
 import torch
 
 import axnn.dsl as ax
-from ax_kernels.utils.activation import silu_gate
 
 from .common import _publish_for_readers
 from .common import _require_bf16
@@ -180,19 +180,52 @@ def h3_ltx_adapter_gated_mlp_kernel(
     out_b = ax.dsl.load(out_proj_bias[c0:c1])
 
     full_tiles, tail_rows = divmod(total_rows, row_tile)
+    use_shocm_gated = bool(core_num > 1 and row_tile * hidden * 2 <= 4 * 1024 * 1024)
 
-    def _run_fused_tile(x_tile, res_tile, rows_idx, r0_static: int, rows_count: int):
-        # matmul (project_runtime_weight): x_tile [rows,C] BF16 @ val_w^T -> val [rows,H/4] BF16.
-        val = _project(x_tile, val_w, (rows_count, hidden_per_core))
-        val = ax.dsl.add(val, val_b, output_dtype=ax.bf16)
-        # matmul (project_runtime_weight): x_tile [rows,C] BF16 @ gate_w^T -> gate [rows,H/4] BF16.
-        gate = _project(x_tile, gate_w, (rows_count, hidden_per_core))
-        gate = ax.dsl.add(gate, gate_b, output_dtype=ax.bf16)
+    # Hoist compact per-core BF16 weights into OCM once when there are enough tiles (>= 8)
+    # to amortize the one-time prologue load + barrier, eliminating per-tile DDR weight reloads
+    # across all 181 tiles of 15s Adapter (total_rows=46,368) without regressing short calls.
+    hoist_w_bytes = (2 * hidden_per_core * channels + c_per_core * hidden) * 2
+    hoist_in_out_w = bool(
+        full_tiles >= 8
+        and hoist_w_bytes <= 2 * 1024 * 1024
+        and hidden_per_core % 8 == 0
+        and hidden % 16 == 0
+        and channels % 16 == 0
+    )
+    if hoist_in_out_w:
+        vg_w_ocm = ax.dsl.create_tensor((2 * hidden_per_core, channels), dtype=ax.bf16, name="adp_vgw")
+        ax.dsl.load(in_proj_weight[h0:h1, :], r=vg_w_ocm[:hidden_per_core, :])
+        ax.dsl.load(in_proj_weight[hidden + h0 : hidden + h1, :], r=vg_w_ocm[hidden_per_core:, :])
+        vg_b_ocm = ax.dsl.concat(val_b, gate_b, dim=0)
+        out_w_ocm = ax.dsl.load(out_w)
+    else:
+        vg_w_ocm = None
+        vg_b_ocm = None
+        out_w_ocm = None
+
+    def _run_fused_tile(x_tile, res_tile, rows_idx, r0_static: int, rows_count: int, *, in_range_loop: bool, tag: str):
+        if hoist_in_out_w:
+            # matmul: x_tile [rows,C] BF16 @ vg_w_ocm^T [2*H/4,C] BF16 -> vg [rows,2*H/4] BF16.
+            vg = ax.dsl.matmul(x_tile, vg_w_ocm, transposed=True, output_dtype=ax.bf16)
+            vg = ax.dsl.add(vg, vg_b_ocm, output_dtype=ax.bf16)
+            val = vg[:, :hidden_per_core]
+            gate = vg[:, hidden_per_core:]
+        else:
+            # matmul (project_runtime_weight): x_tile [rows,C] BF16 @ val_w^T -> val [rows,H/4] BF16.
+            val = _project(x_tile, val_w, (rows_count, hidden_per_core))
+            val = ax.dsl.add(val, val_b, output_dtype=ax.bf16)
+            # matmul (project_runtime_weight): x_tile [rows,C] BF16 @ gate_w^T -> gate [rows,H/4] BF16.
+            gate = _project(x_tile, gate_w, (rows_count, hidden_per_core))
+            gate = ax.dsl.add(gate, gate_b, output_dtype=ax.bf16)
         # silu_gate: val [rows,H/4] BF16 * SiLU(gate [rows,H/4] BF16) -> gated [rows,H/4] BF16.
         gated = silu_gate(val, gate, activation_output_dtype=ax.bf16, output_dtype=ax.bf16)
-        # Publish and subscribe gated_workspace within the SAME CFG block (each tile writes
-        # disjoint rows) so AX8860 MultiCoreJobs attaches real cross-core pub/sub dependencies.
-        if rows_idx is not None:
+        if use_shocm_gated:
+            # Stage activated hidden states in SHARED_OCM to eliminate DDR gated_workspace round-trips.
+            g_tile = ax.dsl.create_tensor((rows_count, hidden), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"{tag}_gsh")
+            ax.dsl.move(gated, r=g_tile[:, h0:h1])
+            _publish_for_readers(g_tile, core_num)
+        elif rows_idx is not None:
             ax.dsl.select_scatter(gated, rows_idx, dim=0, r=gated_workspace[:, h0:h1])
             _publish_for_readers(gated_workspace, core_num)
             g_tile = ax.dsl.index_select(gated_workspace, rows_idx, dim=0)
@@ -200,8 +233,14 @@ def h3_ltx_adapter_gated_mlp_kernel(
             ax.dsl.store(gated, r=gated_workspace[r0_static : r0_static + rows_count, h0:h1])
             _publish_for_readers(gated_workspace, core_num)
             g_tile = ax.dsl.load(gated_workspace[r0_static : r0_static + rows_count, :])
-        # matmul (project_runtime_weight): g_tile [rows,H] BF16 @ out_w^T -> proj [rows,C/4] BF16.
-        proj = _project(g_tile, out_w, (rows_count, c_per_core))
+        if hoist_in_out_w:
+            # matmul: g_tile [rows,H] BF16 @ out_w_ocm^T [C/4,H] BF16 -> proj [rows,C/4] BF16.
+            proj = ax.dsl.matmul(g_tile, out_w_ocm, transposed=True, output_dtype=ax.bf16)
+        else:
+            # matmul (project_runtime_weight): g_tile [rows,H] BF16 @ out_w^T -> proj [rows,C/4] BF16.
+            proj = _project(g_tile, out_w, (rows_count, c_per_core))
+        if use_shocm_gated and in_range_loop:
+            _publish_for_readers(g_tile, core_num)
         proj = ax.dsl.add(proj, out_b, output_dtype=ax.bf16)
         return ax.dsl.add(proj, res_tile, output_dtype=ax.bf16)
 
@@ -215,18 +254,31 @@ def h3_ltx_adapter_gated_mlp_kernel(
             rows = _range_row_indices(tile_idx, row_start=0, row_tile=row_tile, prefix="adp_mlp")
             x_tile = ax.dsl.index_select(x_in, rows, dim=0)
             res_tile = ax.dsl.index_select(residual[:, c0:c1], rows, dim=0)
-            out_tile = _run_fused_tile(x_tile, res_tile, rows, 0, row_tile)
+            out_tile = _run_fused_tile(x_tile, res_tile, rows, 0, row_tile, in_range_loop=True, tag="adp_lp")
             ax.dsl.select_scatter(out_tile, rows, dim=0, r=output[:, c0:c1])
             return output, gated_workspace
 
-        ax.dsl.range(idx, start, stop, step, tile_body, output, gated_workspace)
+        # Keep doubled SHARED_OCM g_tile footprint within 4 MiB headroom when unrolling.
+        mlp_unroll = (
+            2 if (full_tiles >= 2 and (not use_shocm_gated or 2 * row_tile * hidden * 2 <= 4 * 1024 * 1024)) else 1
+        )
+        ax.dsl.range(
+            idx,
+            start,
+            stop,
+            step,
+            tile_body,
+            output,
+            gated_workspace,
+            unroll_factor=mlp_unroll,
+        )
 
     if tail_rows > 0:
         r0 = full_tiles * row_tile
         r1 = r0 + tail_rows
         x_tile = ax.dsl.load(x_in[r0:r1, :])
         res_tile = ax.dsl.load(residual[r0:r1, c0:c1])
-        out_tile = _run_fused_tile(x_tile, res_tile, None, r0, tail_rows)
+        out_tile = _run_fused_tile(x_tile, res_tile, None, r0, tail_rows, in_range_loop=False, tag="adp_tl")
         ax.dsl.store(out_tile, r=output[r0:r1, c0:c1])
     return output
 
