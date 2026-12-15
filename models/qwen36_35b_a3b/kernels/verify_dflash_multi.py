@@ -11,6 +11,7 @@ Isolated in ax-dsl-kernels/models/qwen36_35b_a3b/kernels/:
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
@@ -44,6 +45,7 @@ from kernels.flash_attn_fp8 import (
     _shared_kv_query_head_range,
     gather_rope_cos_sin,
     paged_flash_attention,
+    paged_flash_attention_split_kv,
     prepare_shared_projection_input,
     project_attention_output,
     project_component,
@@ -477,11 +479,23 @@ def flash_attn_verify_multi_impl(
         page_end_s = ax.dsl.index_select(indptr_ocm, s_next, dim=0)
         history_pages_s = ax.dsl.sub(page_end_s, page_start_s, output_dtype=ax.int32)
         vlen_s = ax.dsl.index_select(vlen_ocm, s_idx, dim=0)
-        attn_s = paged_flash_attention(
-            q[rs], k[rs], v[rs],
-            paged_kv_cache, indices_ocm, page_start_s, history_pages_s,
-            kv_head_start, banks=banks, is_causal=True, valid_kv_len=vlen_s,
-        )
+        use_split_kv = shared_kv_projection and slot_tokens <= 16 and os.environ.get("AX_VERIFY_SPLIT_KV", "1") != "0"
+        if use_split_kv:
+            attn_s = paged_flash_attention_split_kv(
+                q[rs], k[rs], v[rs],
+                paged_kv_cache, indices_ocm, page_start_s, history_pages_s,
+                kv_head_start,
+                core_id=core_id, core_count=core_count,
+                pair_rank=pair_rank, cores_per_kv=core_count // kv_head_count,
+                banks=banks, is_causal=True, valid_kv_len=vlen_s,
+                slot_tag=f"_s{s}",
+            )
+        else:
+            attn_s = paged_flash_attention(
+                q[rs], k[rs], v[rs],
+                paged_kv_cache, indices_ocm, page_start_s, history_pages_s,
+                kv_head_start, banks=banks, is_causal=True, valid_kv_len=vlen_s,
+            )
         slot_attns.append(attn_s)
 
     # Stage 3: Single NVFP4 w_o + gate + residual across all S*T rows.

@@ -998,6 +998,253 @@ def paged_flash_attention(
     return attention
 
 
+
+def paged_flash_attention_split_kv(
+    q,
+    k,
+    v,
+    paged_kv_cache,
+    indices,
+    page_start,
+    history_page_count,
+    kv_head_start,
+    *,
+    core_id,
+    core_count,
+    pair_rank,
+    cores_per_kv,
+    banks=None,
+    is_causal=True,
+    valid_kv_len=None,
+    sliding_window_pages=None,
+    slot_tag="",
+):
+    """Core-Pair Split-KV paged FlashAttention for small verify queries (kv_head_count < core_count).
+
+    Cores sharing one KV head split history pages via (page_offset=pair_rank, page_stride=cores_per_kv)
+    so every DDR KV page is read exactly once instead of cores_per_kv times, then merge online-softmax
+    LSE states via contiguous SHARED_OCM slices before applying the local causal current block.
+    """
+    query_len, q_heads_per_core, head_dim = q.shape
+    kv_head_count = k.shape[1]
+    assert v.shape == k.shape and kv_head_count == 1
+    assert query_len <= 16 and cores_per_kv >= 2
+
+    if (
+        banks
+        and banks.get(("pointer", paged_kv_cache.name), False)
+        and ("kv_layer_base", paged_kv_cache.name) not in banks
+    ):
+        _, (page_base, _, _) = banks[paged_kv_cache.name]
+        indices = ax.dsl.add(indices, page_base, output_dtype=ax.uint32)
+        banks = {name: value for name, value in banks.items() if name != paged_kv_cache.name}
+
+    local_rows = query_len * q_heads_per_core
+    pair_rows = cores_per_kv * local_rows
+    core0 = core_id - pair_rank
+
+    # Share Q across the core pair in a contiguous [core_count, local_rows, head_dim] layout.
+    shared_q = ax.dsl.create_tensor(
+        (core_count, local_rows, head_dim),
+        dtype=q.dtype,
+        memory_type=ax.MemoryType.SHARED_OCM,
+        name=f"splitkv_sq{slot_tag}",
+    )
+    ax.dsl.move(q.reshape(1, local_rows, head_dim), r=shared_q[core_id : core_id + 1])
+    axd.pub(shared_q)
+    axd.sub(shared_q)
+
+    # Snapshot pair Q into private OCM before entering per-rank diverging page loops.
+    pair_q = ax.dsl.create_tensor(
+        (cores_per_kv, local_rows, head_dim),
+        dtype=q.dtype,
+        name=f"splitkv_pq{slot_tag}",
+    )
+    for c in range(cores_per_kv):
+        ax.dsl.move(shared_q[core0 + c : core0 + c + 1], r=pair_q[c : c + 1])
+    pair_q_2d = pair_q.reshape(pair_rows, head_dim)
+
+    slot_positions = None
+    page_size_scalar = None
+    if valid_kv_len is not None:
+        if valid_kv_len.memory_type == ax.MemoryType.DDR:
+            valid_kv_len = load_tile(valid_kv_len, banks=banks)
+        slot_positions = ax.dsl.from_numpy(np.arange(_KV_PAGE_SIZE, dtype=np.int32).reshape(1, _KV_PAGE_SIZE))
+        page_size_scalar = ax.dsl.full((1,), ax.int32, _KV_PAGE_SIZE)
+
+    zero_i32 = ax.dsl.zeros((1,), dtype=ax.int32)
+    one_i32 = ax.dsl.from_numpy(np.ones((1,), dtype=np.int32))
+    page_stride_t = ax.dsl.full((1,), dtype=ax.int32, fill_value=cores_per_kv)
+    first_page_t = ax.dsl.full((1,), dtype=ax.int32, fill_value=pair_rank)
+    count_bias_t = ax.dsl.full((1,), dtype=ax.int32, fill_value=cores_per_kv - 1 - pair_rank)
+
+    range_base = zero_i32
+    eff_pages = history_page_count
+    if sliding_window_pages is not None and sliding_window_pages > 0:
+        win_p = ax.dsl.full((1,), ax.int32, int(sliding_window_pages))
+        range_base = ax.dsl.maximum(ax.dsl.sub(history_page_count, win_p, output_dtype=ax.int32), zero_i32)
+        eff_pages = ax.dsl.sub(history_page_count, range_base, output_dtype=ax.int32)
+
+    local_page_count = ax.dsl.div(
+        eff_pages + count_bias_t,
+        page_stride_t,
+        output_dtype=ax.int32,
+        output_rounding=1,
+        high_precision=True,
+    )
+
+    max_state = ax.dsl.full((pair_rows, 1), dtype=q.dtype, fill_value=-3e38)
+    normalizer = ax.dsl.zeros((1, pair_rows), dtype=ax.fp32)
+    accumulator = ax.dsl.zeros((1, pair_rows, head_dim), dtype=q.dtype)
+    packed_workspace = ax.dsl.create_tensor(
+        (pair_rows, 1 + _KV_PAGE_SIZE + 1),
+        dtype=q.dtype,
+        name=f"splitkv_scores{slot_tag}",
+    )
+
+    def split_page_loop_body(
+        local_page,
+        paged_kv_cache,
+        paged_kv_indices,
+        page_start,
+        q_grp,
+        m_st,
+        n_st,
+        a_st,
+    ):
+        page_index = range_base + local_page * page_stride_t + first_page_t
+        physical_page = gather_rows(paged_kv_indices, page_start + page_index, dim=0, banks=banks)
+        k_page, v_page = _load_kv_head_page(paged_kv_cache, physical_page, kv_head_start, banks=banks)
+        tail_mask = _history_tail_mask(
+            page_index,
+            slot_positions,
+            page_size_scalar,
+            valid_kv_len,
+            _KV_PAGE_SIZE,
+            q.dtype,
+        )
+        paged_attn_update(
+            q_grp,
+            (k_page,),
+            (v_page,),
+            m_st,
+            n_st,
+            a_st,
+            packed_workspace,
+            tail_mask=tail_mask,
+        )
+        return (paged_kv_cache, paged_kv_indices, page_start, q_grp, m_st, n_st, a_st)
+
+    loop_res = ax.dsl.range(
+        ax.dsl.zeros((1,), dtype=ax.int32),
+        zero_i32,
+        local_page_count,
+        one_i32,
+        split_page_loop_body,
+        paged_kv_cache,
+        indices,
+        page_start,
+        pair_q_2d,
+        max_state,
+        normalizer,
+        accumulator,
+        unroll_factor=_PAGE_UNROLL_FACTOR,
+    )
+    max_state, normalizer, accumulator = loop_res[-3:]
+
+    # Cross-pair online-softmax LSE merge via contiguous [core_count, cores_per_kv, local_rows, ...] SHARED_OCM.
+    shared_max = ax.dsl.create_tensor(
+        (core_count, cores_per_kv, local_rows),
+        dtype=q.dtype,
+        memory_type=ax.MemoryType.SHARED_OCM,
+        name=f"splitkv_smax{slot_tag}",
+    )
+    shared_sum = ax.dsl.create_tensor(
+        (core_count, cores_per_kv, local_rows),
+        dtype=ax.fp32,
+        memory_type=ax.MemoryType.SHARED_OCM,
+        name=f"splitkv_ssum{slot_tag}",
+    )
+    shared_acc = ax.dsl.create_tensor(
+        (core_count, cores_per_kv, local_rows, head_dim),
+        dtype=q.dtype,
+        memory_type=ax.MemoryType.SHARED_OCM,
+        name=f"splitkv_sacc{slot_tag}",
+    )
+    ax.dsl.move(max_state.reshape(1, cores_per_kv, local_rows), r=shared_max[core_id : core_id + 1])
+    ax.dsl.move(normalizer.reshape(1, cores_per_kv, local_rows), r=shared_sum[core_id : core_id + 1])
+    ax.dsl.move(accumulator.reshape(1, cores_per_kv, local_rows, head_dim), r=shared_acc[core_id : core_id + 1])
+    for t in (shared_max, shared_sum, shared_acc):
+        axd.pub(t)
+        axd.sub(t)
+
+    peer_maxes = [
+        shared_max[core0 + c : core0 + c + 1, pair_rank : pair_rank + 1, :].reshape(local_rows, 1)
+        for c in range(cores_per_kv)
+    ]
+    maximum = peer_maxes[0]
+    for pm in peer_maxes[1:]:
+        maximum = ax.dsl.maximum(maximum, pm)
+    ratios = [
+        ax.dsl.exp(ax.dsl.sub(pm, maximum), output_dtype=ax.fp32).reshape(1, local_rows)
+        for pm in peer_maxes
+    ]
+    merged_sum = ax.dsl.mul(
+        ratios[0],
+        shared_sum[core0 : core0 + 1, pair_rank : pair_rank + 1, :].reshape(1, local_rows),
+        output_dtype=ax.fp32,
+    )
+    merged_acc = ax.dsl.mul(
+        ratios[0].reshape(1, local_rows, 1),
+        shared_acc[core0 : core0 + 1, pair_rank : pair_rank + 1, :, :].reshape(1, local_rows, head_dim),
+        output_dtype=ax.fp32,
+    )
+    for c in range(1, cores_per_kv):
+        merged_sum = ax.dsl.add(
+            merged_sum,
+            ax.dsl.mul(
+                ratios[c],
+                shared_sum[core0 + c : core0 + c + 1, pair_rank : pair_rank + 1, :].reshape(1, local_rows),
+                output_dtype=ax.fp32,
+            ),
+            output_dtype=ax.fp32,
+        )
+        merged_acc = ax.dsl.add(
+            merged_acc,
+            ax.dsl.mul(
+                ratios[c].reshape(1, local_rows, 1),
+                shared_acc[core0 + c : core0 + c + 1, pair_rank : pair_rank + 1, :, :].reshape(1, local_rows, head_dim),
+                output_dtype=ax.fp32,
+            ),
+            output_dtype=ax.fp32 if c < cores_per_kv - 1 else q.dtype,
+        )
+
+    # Local causal current-block update on this core's owned Q heads.
+    active_mask_np = np.zeros((query_len, query_len), dtype=q.dtype.nptype)
+    if is_causal:
+        active_mask_np[np.triu_indices(query_len, k=1)] = -3e38
+    group_mask = ax.dsl.from_numpy(np.repeat(active_mask_np, q_heads_per_core, axis=0))
+    local_ws = ax.dsl.create_tensor(
+        (local_rows, 1 + query_len),
+        dtype=q.dtype,
+        name=f"splitkv_cur{slot_tag}",
+    )
+    paged_attn_update(
+        q.reshape(local_rows, head_dim),
+        (k.reshape(query_len, head_dim),),
+        (v.reshape(query_len, head_dim),),
+        maximum,
+        merged_sum,
+        merged_acc,
+        local_ws,
+        group_mask,
+    )
+    attention = ax.dsl.create_tensor((query_len, q_heads_per_core * head_dim), dtype=q.dtype, name=f"splitkv_out{slot_tag}")
+    target = attention.reshape(1, local_rows, head_dim)
+    ax.dsl.div(merged_acc, merged_sum.reshape(1, local_rows, 1), r=target)
+    return attention
+
+
 def project_attention_output(
     attention,
     weight,
