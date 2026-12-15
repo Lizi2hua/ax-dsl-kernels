@@ -26,12 +26,113 @@ from ..projection import NVFP4_BLOCK_SIZE
 from ..projection import NVFP4_SCALE2_OC_TILE
 from ..projection import is_nvfp4_weight as _is_nvfp4_weight
 from ..projection import nvfp4_storage_factor as _nvfp4_storage_factor
+from ..projection import project_runtime_weight as _base_project_runtime_weight
 from ..projection import projection_scale2_rows as _projection_scale2_rows
 from ..projection import projection_scale_rows as _projection_scale_rows
 from ..projection import validate_runtime_projection_weight as _validate_runtime_projection_weight
 
 LTX_NORM_EPS = 1e-6
 LTX_NORM_CHANNEL_TILE = 512
+
+
+def is_ltx_block_fp8(weight, scale, scale2) -> bool:
+    """Return True when ``(weight, scale, scale2)`` is compressed/per-row Block FP8 with BF16 scales."""
+    return bool(scale2 is None and scale is not None and weight.dtype == ax.fp8_e4m3 and scale.dtype == ax.bf16)
+
+
+def maybe_hoist_ltx_fp8_scale(weight, scale, scale2, *, fp8_oc_tile: int = 128, fp8_ic_tile: int = 2048):
+    """Hoist tiny BF16 Block-FP8 scale tables (<= 8 KiB) into private OCM once per kernel launch."""
+    if (
+        is_ltx_block_fp8(weight, scale, scale2)
+        and fp8_oc_tile > 0
+        and fp8_ic_tile >= FP8_BLOCK_SIZE * FP8_MIN_SCALE_GROUPS
+        and fp8_ic_tile % FP8_BLOCK_SIZE == 0
+    ):
+        oc, ic = weight.shape
+        sr, sc = scale.shape
+        if oc % sr == 0 and ic == sc * FP8_BLOCK_SIZE and oc % fp8_oc_tile == 0:
+            scale_out_block = oc // sr
+            eff_ic = min(fp8_ic_tile, ic)
+            rem_ic = ic % eff_ic
+            if fp8_oc_tile % scale_out_block == 0 and (rem_ic == 0 or rem_ic >= FP8_BLOCK_SIZE * FP8_MIN_SCALE_GROUPS):
+                return ax.dsl.load(scale), True
+    return scale, False
+
+
+def project_ltx_runtime_weight(
+    x,
+    weight,
+    output_shape,
+    weight_scale=None,
+    weight_scale2=None,
+    *,
+    result=None,
+    add_assign: bool = False,
+    fp8_oc_tile: int = 128,
+    fp8_ic_tile: int = 2048,
+    scale_in_ocm: bool = False,
+):
+    """Tuned LTX-2.5 runtime projection helper (OC=128 + OCM-hoisted scales for Block FP8).
+
+    Isolated under ``ltx_dit/common.py`` so Stage 1 H3 DiT ``projection.py`` cache keys stay
+    bit-for-bit unchanged. Falls back cleanly to ``projection.project_runtime_weight`` for
+    BF16, MXFP8, NVFP4, or non-aligned dimensions.
+    """
+    if (
+        is_ltx_block_fp8(weight, weight_scale, weight_scale2)
+        and fp8_oc_tile > 0
+        and fp8_ic_tile >= FP8_BLOCK_SIZE * FP8_MIN_SCALE_GROUPS
+        and fp8_ic_tile % FP8_BLOCK_SIZE == 0
+    ):
+        output_channels, input_channels = weight.shape
+        scale_rows, scale_cols = weight_scale.shape
+        if (
+            output_channels % scale_rows == 0
+            and input_channels == scale_cols * FP8_BLOCK_SIZE
+            and output_channels % fp8_oc_tile == 0
+        ):
+            scale_out_block = output_channels // scale_rows
+            if fp8_oc_tile % scale_out_block == 0:
+                eff_ic = min(fp8_ic_tile, input_channels)
+                # Ensure tail IC slice also has >= FP8_MIN_SCALE_GROUPS blocks.
+                rem_ic = input_channels % eff_ic
+                if rem_ic == 0 or rem_ic >= FP8_BLOCK_SIZE * FP8_MIN_SCALE_GROUPS:
+                    if result is None:
+                        result = ax.dsl.create_tensor(output_shape, dtype=x.dtype)
+                    for oc0 in range(0, output_channels, fp8_oc_tile):
+                        oc1 = oc0 + fp8_oc_tile
+                        s_r0 = oc0 // scale_out_block
+                        s_r1 = oc1 // scale_out_block
+                        for ic0 in range(0, input_channels, eff_ic):
+                            ic1 = min(ic0 + eff_ic, input_channels)
+                            tile = ax.dsl.create_tensor(
+                                (oc1 - oc0, ic1 - ic0), dtype=weight.dtype, name=f"ltxp_o{oc0}_i{ic0}"
+                            )
+                            ax.dsl.load(weight[oc0:oc1, ic0:ic1], r=tile)
+                            s_slice = weight_scale[s_r0:s_r1, ic0 // FP8_BLOCK_SIZE : ic1 // FP8_BLOCK_SIZE]
+                            s_tile = s_slice if scale_in_ocm else ax.dsl.load(s_slice)
+                            ax.dsl.matmul(
+                                x[:, ic0:ic1],
+                                tile,
+                                transposed=True,
+                                output_dtype=x.dtype,
+                                output_add_assign=add_assign or (ic0 > 0),
+                                w_scale=s_tile,
+                                w_scale2=1.0,
+                                r=result[..., oc0:oc1],
+                            )
+                    return result
+    if scale_in_ocm:
+        raise ValueError("scale_in_ocm=True requires aligned Block FP8 weights")
+    return _base_project_runtime_weight(
+        x,
+        weight,
+        output_shape,
+        weight_scale,
+        weight_scale2,
+        result=result,
+        add_assign=add_assign,
+    )
 
 
 def _ltx_nvfp4_scale2_waves_valid(oc: int, core_num: int, oc_shard_size: int) -> bool:

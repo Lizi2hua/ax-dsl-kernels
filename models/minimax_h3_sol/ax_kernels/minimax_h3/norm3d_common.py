@@ -26,8 +26,8 @@ import os
 import numpy as np
 import torch
 
-import axnn.dsl as ax
 from axnn.dsl import parallel as axd
+import axnn.dsl as ax
 
 from .common import _require_bf16
 from .runtime import ensure_brun_session
@@ -149,6 +149,27 @@ def _uniform_range_split(total_rows: int, local_rows: int, row_tile: int, core_n
     return True, full_tiles, tail_rows
 
 
+def _uniform_range_unroll(total_rows: int, row_tile: int, core_num: int, max_unroll: int = 2) -> int:
+    """Return a core-uniform ``ax.dsl.range`` unroll factor so all cores share BlockGraph topology."""
+    if max_unroll <= 1:
+        return 1
+    any_tail = any((_row_shard(total_rows, c, core_num)[1] % row_tile) > 0 for c in range(core_num))
+    min_full = min(
+        (
+            (_row_shard(total_rows, c, core_num)[1] // row_tile)
+            - (
+                1
+                if any_tail
+                and (_row_shard(total_rows, c, core_num)[1] % row_tile) == 0
+                and (_row_shard(total_rows, c, core_num)[1] // row_tile) > 0
+                else 0
+            )
+        )
+        for c in range(core_num)
+    )
+    return max_unroll if min_full >= max_unroll else 1
+
+
 @ax.builder(
     run_mode=ax.RunMode(os.environ.get("RUN_MODE", "CRUN")),
     dump_path=os.environ.get("MINIMAX_H3_PIXELNORM_DUMP_PATH", "/tmp/minimax_h3_pixelnorm"),
@@ -184,7 +205,9 @@ def pixelnorm_2d_kernel(x, output, eps, apply_silu, row_tile):
             ax.dsl.select_scatter(normalized, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx, start, stop, step, body, output)
+        ax.dsl.range(
+            idx, start, stop, step, body, output, unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num)
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -230,7 +253,9 @@ def layernorm_no_affine_2d_kernel(x, output, eps, row_tile):
             ax.dsl.select_scatter(normalized, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx, start, stop, step, body, output)
+        ax.dsl.range(
+            idx, start, stop, step, body, output, unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num)
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -323,7 +348,16 @@ def _groupnorm_two_pass_body(
             ax.dsl.add(local_sq, tile_sq, output_dtype=ax.fp32, r=local_sq)
             return local_sum, local_sq
 
-        ax.dsl.range(idx1, start1, stop1, step1, pass1_body, local_sum, local_sq)
+        ax.dsl.range(
+            idx1,
+            start1,
+            stop1,
+            step1,
+            pass1_body,
+            local_sum,
+            local_sq,
+            unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num),
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile
@@ -410,7 +444,15 @@ def _groupnorm_two_pass_body(
             ax.dsl.select_scatter(out_tile, rows, dim=0, r=output)
             return output
 
-        ax.dsl.range(idx2, start2, stop2, step2, pass2_body, output)
+        ax.dsl.range(
+            idx2,
+            start2,
+            stop2,
+            step2,
+            pass2_body,
+            output,
+            unroll_factor=_uniform_range_unroll(total_rows, row_tile, core_num),
+        )
 
     if tail_rows > 0:
         r0 = row_start + full_tiles * row_tile

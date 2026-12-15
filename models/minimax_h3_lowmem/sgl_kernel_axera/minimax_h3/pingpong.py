@@ -127,10 +127,13 @@ class DitPingPongStreamer:
                 if dest.device.type == "cpu":
                     dest.copy_(group.host)
                 else:
+                    from .cmm_weights import pingpong_io_threads
+
                     group.read_into(
                         dest,
                         expected_pa=self._slot_pas[slot_idx],
                         sync_stream=False,
+                        threads=pingpong_io_threads(),
                     )
                 self.total_io_s += time.perf_counter() - t0
                 self.total_blocks_streamed += 1

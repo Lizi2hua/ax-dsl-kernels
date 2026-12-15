@@ -235,7 +235,8 @@ class Qwen3VLDSLVisionRunner:
         if self._prep_dropped:
             raise RuntimeError(
                 "host prep tensors were dropped after the first warmup; "
-                "re-construct Qwen3VLDSLVisionRunner to stage again"
+                "re-construct Qwen3VLDSLVisionRunner or restage(prepared) "
+                "with a fresh pack to stage again"
             )
         self.device = torch.device(device)
         t = self._tensors
@@ -279,6 +280,18 @@ class Qwen3VLDSLVisionRunner:
     def clear(self) -> None:
         self._tensors = {}
         self._staged = False
+
+    def restage(self, prepared) -> None:
+        """Adopt a freshly prepared weight tree after :meth:`clear`.
+
+        Staged serving clears the runner at the TE phase exit, and the cleared
+        tree's arena slices were rewound with it -- the only safe way back is
+        a new ``load_pack_into`` result (or a new runner instance); re-warming
+        the old prepared dict would silently read overwritten memory.
+        """
+        self._tensors = prepared
+        self.device = prepared["embed_weight"].device
+        self._prep_dropped = self._staged = True
 
     # ---- forward ----
 

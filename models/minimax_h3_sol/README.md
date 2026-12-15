@@ -1,6 +1,6 @@
 # MiniMax-H3 Sol — 两阶段级联方案（Sol-H3-Spark）
 
-本目录提供 AX8860（4 核）上 **MiniMax-H3 两阶段级联方案**（Stage 1.5 / Stage 2 / Stage 3）的专属 NPU AXDSL 内核、`axnn` Conv3D 补丁、LTX-2.5 权重打包/预编译工具与实测基线文档（源码基线：`npu-codebase` `feat/h3-staging-2stage`，commit `cab3e435`，见 `npu_base_commit.txt`），架构参考 [NVlabs Sol-H3-Spark](https://github.com/NVlabs/Sana/blob/sol-engine/models/minimax_h3/Sol-H3-Spark)。
+本目录提供 AX8860（4 核）上 **MiniMax-H3 两阶段级联方案**（Stage 1.5 / Stage 2 / Stage 3）的专属 NPU AXDSL 内核、`axnn` 补丁、LTX-2.5 权重打包/预编译工具与实测基线文档（源码基线：`npu-codebase` `feat/h3-staging-2stage`，commit `6b5201be`，见 `npu_base_commit.txt`），架构参考 [NVlabs Sol-H3-Spark](https://github.com/NVlabs/Sana/blob/sol-engine/models/minimax_h3/Sol-H3-Spark)。
 
 ### 与另外两个核心模块的组合关系
 
@@ -26,10 +26,11 @@
 
 | 路径 | 对应 `npu-codebase` 路径 | 职责 |
 |---|---|---|
-| `ax_kernels/minimax_h3/` | `ax-kernels/ax_kernels/minimax_h3/` | Stage 1.5/2/3 核心 AXDSL 内核库：`ltx_dit/`（LTX-2.5 FFN、Exact Dense/Sol-Attn、AV Stream、IO）、`h3_upscaler.py`、`h3_ltx_adapter.py`、`ltx_video_vae_decoder.py`、`ltx_audio_vae_encoder.py`、`conv3d_common.py`、`norm3d_common.py` 等 29 个文件 |
+| `ax_kernels/minimax_h3/` | `ax-kernels/ax_kernels/minimax_h3/` | Stage 1.5/2/3 核心 AXDSL 内核库：`ltx_dit/`（LTX-2.5 FFN、Exact Dense / Opt2 Dense、Sol-Attn、AV Stream、IO/IO-Proj）、`ltx_gemma4.py`（4 核 Gemma-4 12B FP8 在线 Prompt 编码器）、`h3_upscaler.py`、`h3_ltx_adapter.py`、`ltx_video_vae_decoder.py`、`ltx_vae_fused_ops.py`、`ltx_audio_vae_encoder.py`、`conv3d_common.py`、`conv3d_fused.py`、`conv3d_mxfp8.py`、`norm3d_common.py` 等 35 个文件 |
 | `sgl_kernel_axera/ltx25/` | `sgl-kernel-axera/python/sgl_kernel_axera/ltx25/` | LTX-2.5 22B 运行时内核：`fp8_linear.py`、`sol_vsa_attn.py`、`attn_kernel.py`、`conv3d_axera.py`、`thwc_ops.py`、`fused_ops.py`、`pingpong_loader.py` |
 | `patches/axnn_conv3d_runtime_weight.patch` | `axnn/`（commit `398ef675`） | **必需补丁**：为 AX8860 `axnn` 增加 runtime-weight Conv3D 支持，编译 Stage 1.5 / Stage 3 的 3D Conv DSL 内核依赖此补丁 |
-| `tools/` | `tools/minimax_h3/` | `pack_ltx25_fp8block.py`、`build_ltx25_prompt_cache.py`、`compile_ltx25_fp8_host.py`、`compile_ltx25_sol_vsa_host.py`、`validate_two_stage_15s_gpu.py` |
+| `patches/axnn_dsl_cache_and_dau_opt.patch` | `axnn/`（`cab3e435..6b5201be`） | **推荐补丁**：AX8860 DSL 缓存优化（`builder_.py`、`cache.py`）与 4-DAU `reduce_max_sub` / tiler 寄存器优化（`cmd_dau.py`、`tiler_reg.py`） |
+| `tools/` | `tools/minimax_h3/` | `pack_ltx25_fp8block.py`、`pack_ltx25_gemma4_fp8block.py`、`build_ltx25_prompt_cache.py`、`compile_ltx25_fp8_host.py`、`compile_ltx25_sol_vsa_host.py`、`compile_ltx25_gemma4_host.py`、`prepare_ltx25_stage2_small_cmm_pack.py`、`prepare_ltx_vae_cmm_pack.py`、`test_compile_dit_dense_29604.py`、`two_stage_15s_baseline.env`、`validate_two_stage_15s_gpu.py` |
 | `MINIMAX_H3_BASELINE.md` | `sglang_axera/scripts/axera/MINIMAX_H3_BASELINE.md` | v16 基线实测数据、启动契约与验收记录 |
 
 ---

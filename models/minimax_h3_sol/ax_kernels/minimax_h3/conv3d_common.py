@@ -32,6 +32,7 @@ import axnn.dsl as ax
 from axnn.opset import tensor as _opset_tensor
 from axnn.opset import utils as _opset_utils
 
+from .common import _publish_for_readers
 from .common import _require_bf16
 from .norm3d_common import _check_same_device
 from .norm3d_common import _range_row_indices
@@ -41,13 +42,17 @@ from .projection import project_runtime_weight as _project
 from .runtime import ensure_brun_session
 
 # Per-core OCM on AX8860 is ~6.6 MiB (6,923,264 B). Keep the pinned OCM-aligned
-# weight tile <= 1.8 MiB and the simultaneous peak activation footprint
-# (loaded tile + materialized pad/concat copy + output tile) <= 2.0 MiB so
-# weight + encoded weight + activations fit with generous scheduling headroom.
+# weight tile <= 1.8 MiB for AxConvV2; for the MatMul Conv3D path, chunked weight
+# load+transpose avoids doubling weight OCM so w_taps fits up to 3.6 MB (unlocking
+# N=128/256 across all 4 CONV processors) while keeping total private OCM <= 5.4 MB
+# and cooperatively staging shared input tiles in 8 MiB SHARED_OCM when OC-sharded.
 CONV3D_WEIGHT_TILE_BYTES = 1_800_000
 CONV3D_ACT_TILE_BYTES = 2_000_000
-CONV3D_MATMUL_WEIGHT_BYTES = 1_850_000
+CONV3D_MATMUL_WEIGHT_BYTES = 3_600_000
+CONV3D_MATMUL_TOTAL_OCM_BYTES = 5_400_000
+CONV3D_MATMUL_SHOCM_X_BYTES = 4_500_000
 CONV3D_MATMUL_ACT_BYTES = 2_200_000
+CONV3D_MATMUL_W_CHUNK_BYTES = 512_000
 POINTWISE_ROW_TILE = 256
 
 
@@ -253,6 +258,46 @@ def _conv3d_matmul_is_d_sharded(
     )
 
 
+def _auto_conv3d_ic_tile(
+    x_shape: tuple[int, ...],
+    w_shape: tuple[int, ...],
+    stride: tuple[int, int, int],
+    padding: tuple[int, int, int, int, int, int],
+    core_num: int,
+    oc_tile: Optional[int] = None,
+) -> int:
+    """Select IC wave size for MatMul-lowered Conv3D so large-IC layers saturate N=128 CONV procs."""
+    _, iD, _, _, ic = x_shape
+    oc, _, kd, kh, kw = w_shape
+    if not _use_conv3d_matmul_path(x_shape, w_shape, stride):
+        return ic
+    sd, _, _ = stride
+    pf, pb, _, _, _, _ = padding
+    oD = _conv3d_output_dim(iD, pf, pb, kd, sd)
+    k_vol = kd * kh * kw
+    d_sharded = _conv3d_matmul_is_d_sharded(oD, oc, ic, k_vol, core_num)
+    if d_sharded or not (oc >= core_num and oc % core_num == 0):
+        return ic
+    oc_per_core = oc // core_num
+    # Only split IC into 512-channel waves when full-IC cannot fit N=128 (e.g. ic=1024, k_vol=27).
+    # Require oc_per_core % eff_oc == 0 and eff_oc % 8 == 0 so acc_workspace has exact tail-free width
+    # and 32B FP32 alignment across all OC tiles.
+    eff_oc = 128 if oc_tile is None else int(oc_tile)
+    if (
+        ic >= 1024
+        and ic % 512 == 0
+        and oc_per_core >= 128
+        and oc_per_core % 128 == 0
+        and eff_oc >= 128
+        and eff_oc % 8 == 0
+        and oc_per_core % eff_oc == 0
+        and eff_oc * ic * k_vol * 2 > CONV3D_MATMUL_WEIGHT_BYTES
+        and eff_oc * 512 * k_vol * 2 <= CONV3D_MATMUL_WEIGHT_BYTES
+    ):
+        return 512
+    return ic
+
+
 def _conv3d_matmul_body(
     x,
     weight,
@@ -266,14 +311,29 @@ def _conv3d_matmul_body(
     has_bias: bool,
     core_id: int,
     core_num: int,
+    ic_tile: int = 0,
+    acc_workspace=None,
 ):
-    """4-core stride-1 Conv3D lowered to once-per-OC-tile weight unpack + shifted 2D MatMul."""
+    """4-core stride-1 Conv3D lowered to chunked weight unpack + shifted 2D MatMul.
+
+    Uses chunked weight load/transpose (avoiding 2x weight OCM residency so ``oc_tile=128/256``
+    saturates all 4 AX8860 CONV processors), cooperative 4-core ``SHARED_OCM`` staging of
+    padded input tiles when OC-sharded (4x fewer input DDR reads and padding work), and
+    optional IC-wave FP32 accumulation for wide ``ic >= 1024`` layers (e.g. VAE stage 0).
+    """
     _, iD, iH, iW, ic = x.shape
     oc, _, kd, kh, kw = weight.shape
     _, oD, oH, oW, _ = output.shape
     pf, pb, pt, pbot, pl, pr = padding
     k_vol = kd * kh * kw
     w_in = oW + kw - 1
+
+    eff_ic_tile = ic if (ic_tile <= 0 or ic_tile >= ic) else ic_tile
+    assert ic % eff_ic_tile == 0, f"ic ({ic}) must be divisible by ic_tile ({eff_ic_tile})"
+    n_ic_waves = ic // eff_ic_tile
+    if n_ic_waves > 1:
+        assert acc_workspace is not None and acc_workspace.dtype == ax.fp32
+        assert acc_workspace.shape == (core_num, oD * oH, oW, oc_tile)
 
     d_sharded = _conv3d_matmul_is_d_sharded(oD, oc, ic, k_vol, core_num)
     oc_sharded = (not d_sharded) and (oc >= core_num and oc % core_num == 0)
@@ -290,6 +350,10 @@ def _conv3d_matmul_body(
         min_core_d = oD // core_num
 
     core_d_end = core_d_start + core_d_count
+    if n_ic_waves > 1:
+        assert (
+            oc_per_core % oc_tile == 0 and oc_tile % 8 == 0
+        ), f"IC-wave accumulation requires oc_per_core ({oc_per_core}) divisible by 8-aligned oc_tile ({oc_tile})"
     if core_d_count == 0:
         return output
 
@@ -327,6 +391,7 @@ def _conv3d_matmul_body(
         h_bound_ranges.append((oh0, min(oh0 + h_tile, oH)))
 
     weight_flat = weight.reshape(oc, ic * k_vol)
+    weight_ic_flat = weight.reshape(oc * n_ic_waves, eff_ic_tile * k_vol) if n_ic_waves > 1 else None
     x_dh = x.reshape(iD * iH, iW, ic)
     dyn_oc = oc_sharded and (oc_per_core % oc_tile == 0) and (oc_per_core // oc_tile >= 2)
     total_oc_tiles = (oc // oc_tile) if dyn_oc else 1
@@ -334,6 +399,10 @@ def _conv3d_matmul_body(
     # for BF16); non-16-aligned oc (e.g. 24) carries per-pixel OCM alignment padding
     # between pixels along oW and must repack to 2D [ht*oW, oc] before scattering.
     full_oc_row_scatter = (not oc_sharded) and (not dyn_oc) and (oc_tile == oc) and (oc % 16 == 0)
+    use_shocm_x = bool(
+        oc_sharded and core_num > 1 and kd * (h_tile + kh - 1) * w_in * eff_ic_tile * 2 <= CONV3D_MATMUL_SHOCM_X_BYTES
+    )
+    acc_core_base = None if n_ic_waves == 1 else acc_workspace[core_id : core_id + 1].reshape(oD * oH, oW, oc_tile)
 
     def _pad_w(x_ocm):
         if pl == 0 and pr == 0:
@@ -342,19 +411,142 @@ def _conv3d_matmul_body(
             return _pad_ocm_axis_reflect(x_ocm, dim=3, pad_before=pl, pad_after=pr)
         return _pad_ocm_axis_zero(x_ocm, dim=3, pad_before=pl, pad_after=pr)
 
-    def _run_matmul_taps(x_pad, w_taps, b_ocm, ht: int, oc_len: int):
+    def _pad_w_3d(x_3d):
+        if pl == 0 and pr == 0:
+            return x_3d
+        if spatial_pad_mode == "reflect":
+            return _pad_ocm_axis_reflect(x_3d, dim=1, pad_before=pl, pad_after=pr)
+        return _pad_ocm_axis_zero(x_3d, dim=1, pad_before=pl, pad_after=pr)
+
+    def _resolve_d_src(raw_d: int) -> Optional[int]:
+        if 0 <= raw_d < iD:
+            return raw_d
+        if temporal_pad_mode in ("replicate_symmetric", "replicate_causal"):
+            return 0 if raw_d < 0 else iD - 1
+        return None
+
+    def _resolve_h_src(raw_h: int) -> Optional[int]:
+        if 0 <= raw_h < iH:
+            return raw_h
+        if spatial_pad_mode == "reflect":
+            return -raw_h if raw_h < 0 else 2 * (iH - 1) - raw_h
+        return None
+
+    def _load_w_taps_chunked(oc_start: int, oc_len: int, oc_rows, ic_w: int, tag: str):
+        """Load and transpose ``[oc_len, eff_ic_tile, k_vol] -> [k_vol, oc_len, eff_ic_tile]`` in bounded chunks."""
+        bytes_per_oc_w = max(eff_ic_tile * k_vol * 2, 1)
+        if oc_len * bytes_per_oc_w <= CONV3D_MATMUL_W_CHUNK_BYTES and n_ic_waves == 1:
+            if oc_rows is None:
+                w_raw = ax.dsl.load(weight_flat[oc_start : oc_start + oc_len, :]).reshape(oc_len, eff_ic_tile, k_vol)
+            else:
+                w_raw = ax.dsl.index_select(weight_flat, oc_rows, dim=0).reshape(oc_len, eff_ic_tile, k_vol)
+            # transpose: w_raw [oc_len, eff_ic_tile, k_vol] BF16 -> w_taps [k_vol, oc_len, eff_ic_tile] BF16.
+            return ax.dsl.transpose(w_raw, perm=(2, 0, 1))
+
+        w_taps = ax.dsl.create_tensor((k_vol, oc_len, eff_ic_tile), dtype=ax.bf16, name=f"{tag}_wt")
+        raw_chunk = min(oc_len, max(1, CONV3D_MATMUL_W_CHUNK_BYTES // bytes_per_oc_w))
+        w_chunk = raw_chunk
+        for cand in (32, 16, 8, 4, 2, 1):
+            if cand <= raw_chunk and oc_len % cand == 0:
+                w_chunk = cand
+                break
+        n_ic_u32 = (
+            ax.dsl.full((1,), dtype=ax.uint32, fill_value=n_ic_waves)
+            if (oc_rows is not None and n_ic_waves > 1)
+            else None
+        )
+        ic_w_u32 = (
+            ax.dsl.full((1,), dtype=ax.uint32, fill_value=ic_w) if (oc_rows is not None and n_ic_waves > 1) else None
+        )
+        for c0 in range(0, oc_len, w_chunk):
+            c1 = min(c0 + w_chunk, oc_len)
+            cl = c1 - c0
+            if oc_rows is None:
+                if n_ic_waves == 1:
+                    w_raw = ax.dsl.load(weight_flat[oc_start + c0 : oc_start + c1, :]).reshape(cl, eff_ic_tile, k_vol)
+                else:
+                    w_idx = ax.dsl.from_numpy(
+                        np.asarray([(oc_start + oc_i) * n_ic_waves + ic_w for oc_i in range(c0, c1)], dtype=np.uint32),
+                        prefix=f"{tag}_wi{c0}",
+                    )
+                    w_raw = ax.dsl.index_select(weight_ic_flat, w_idx, dim=0).reshape(cl, eff_ic_tile, k_vol)
+            else:
+                oc_sub = oc_rows[c0:c1]
+                if n_ic_waves == 1:
+                    w_raw = ax.dsl.index_select(weight_flat, oc_sub, dim=0).reshape(cl, eff_ic_tile, k_vol)
+                else:
+                    w_idx = ax.dsl.add(
+                        ax.dsl.mul(oc_sub, n_ic_u32, output_dtype=ax.uint32),
+                        ic_w_u32,
+                        output_dtype=ax.uint32,
+                    )
+                    w_raw = ax.dsl.index_select(weight_ic_flat, w_idx, dim=0).reshape(cl, eff_ic_tile, k_vol)
+            # transpose: w_raw [cl, eff_ic_tile, k_vol] BF16 -> w_taps[:, c0:c1, :] [k_vol, cl, eff_ic_tile] BF16.
+            ax.dsl.transpose(w_raw, perm=(2, 0, 1), r=w_taps[:, c0:c1, :])
+        return w_taps
+
+    def _stage_x_pad_shocm(
+        row_specs: list[Optional[int]],
+        dyn_off_u32,
+        ic0: int,
+        h_in: int,
+        tag: str,
+    ):
+        """Cooperatively stage padded ``[kd * h_in, w_in, eff_ic_tile]`` in ``SHARED_OCM`` across cores."""
+        total_rows = kd * h_in
+        assert len(row_specs) == total_rows
+        x_pad_sh = ax.dsl.create_tensor(
+            (total_rows, w_in, eff_ic_tile), dtype=ax.bf16, memory_type=ax.MemoryType.SHARED_OCM, name=f"{tag}_xsh"
+        )
+        r0, r_cnt = _row_shard(total_rows, core_id, core_num)
+        if r_cnt > 0:
+            # Group owned rows into maximal contiguous runs of valid vs zero rows.
+            pos = r0
+            end = r0 + r_cnt
+            run_id = 0
+            while pos < end:
+                if row_specs[pos] is None:
+                    nxt = pos + 1
+                    while nxt < end and row_specs[nxt] is None:
+                        nxt += 1
+                    ax.dsl.move(
+                        ax.dsl.zeros((nxt - pos, w_in, eff_ic_tile), dtype=ax.bf16),
+                        r=x_pad_sh[pos:nxt, :, :],
+                    )
+                    pos = nxt
+                else:
+                    idxs = []
+                    nxt = pos
+                    while nxt < end and row_specs[nxt] is not None:
+                        idxs.append(int(row_specs[nxt]))
+                        nxt += 1
+                    lane_u32 = ax.dsl.from_numpy(np.asarray(idxs, dtype=np.uint32), prefix=f"{tag}_sl{run_id}")
+                    sel_u32 = (
+                        lane_u32 if dyn_off_u32 is None else ax.dsl.add(lane_u32, dyn_off_u32, output_dtype=ax.uint32)
+                    )
+                    x_loc = ax.dsl.index_select(x_dh, sel_u32, dim=0)
+                    if n_ic_waves > 1:
+                        x_loc = x_loc[:, :, ic0 : ic0 + eff_ic_tile]
+                    x_loc = _pad_w_3d(x_loc)
+                    ax.dsl.move(x_loc, r=x_pad_sh[pos:nxt, :, :])
+                    pos = nxt
+                run_id += 1
+        _publish_for_readers(x_pad_sh, core_num)
+        return x_pad_sh
+
+    def _run_matmul_taps(x_pad, w_taps, b_ocm, ht: int, oc_len: int, *, emit_bf16: bool = True):
         h_in = ht + kh - 1
         m_span = (ht - 1) * w_in + oW
         y_acc = ax.dsl.create_tensor((m_span, oc_len), dtype=ax.fp32)
         for kd_i in range(kd):
-            x_frame = x_pad[0:1, kd_i : kd_i + 1, :, :, :].reshape(h_in * w_in, ic)
+            x_frame = x_pad[0:1, kd_i : kd_i + 1, :, :, :].reshape(h_in * w_in, eff_ic_tile)
             for kh_i in range(kh):
                 for kw_i in range(kw):
                     tap = (kd_i * kh + kh_i) * kw + kw_i
                     off = kh_i * w_in + kw_i
                     x_2d = x_frame[off : off + m_span, :]
-                    w_2d = w_taps[tap : tap + 1, :, :].reshape(oc_len, ic)
-                    # matmul: x_2d [m_span,ic] BF16 @ w_2d^T [oc_len,ic] BF16 -> y_acc [m_span,oc_len] FP32.
+                    w_2d = w_taps[tap : tap + 1, :, :].reshape(oc_len, eff_ic_tile)
+                    # matmul: x_2d [m_span,eff_ic_tile] BF16 @ w_2d^T [oc_len,eff_ic_tile] BF16 -> y_acc [m_span,oc_len] FP32.
                     ax.dsl.matmul(
                         x_2d,
                         w_2d,
@@ -363,24 +555,25 @@ def _conv3d_matmul_body(
                         output_add_assign=(tap > 0),
                         r=y_acc,
                     )
+        if not emit_bf16:
+            return y_acc
         if has_bias:
             # add: y_acc [m_span,oc_len] FP32, b_ocm [1,oc_len] FP32 -> y_bf16 [m_span,oc_len] BF16.
             return ax.dsl.add(y_acc, b_ocm, output_dtype=ax.bf16)
         # cast: y_acc [m_span,oc_len] FP32 -> y_bf16 [m_span,oc_len] BF16.
         return ax.dsl.cast(y_acc, dtype=ax.bf16)
 
-    def _extract_y_rows(y_bf16, ht: int, oc_len: int):
+    def _extract_y_rows(y_mat, ht: int, oc_len: int):
         if ht == 1 or w_in == oW:
-            return y_bf16.reshape(ht, oW, oc_len)
+            return y_mat.reshape(ht, oW, oc_len)
         y_head = ax.dsl.reshape(
-            y_bf16[: (ht - 1) * w_in, :].reshape(ht - 1, w_in, oc_len)[:, :oW, :],
+            y_mat[: (ht - 1) * w_in, :].reshape(ht - 1, w_in, oc_len)[:, :oW, :],
             shape=(ht - 1, oW, oc_len),
         )
-        y_last = y_bf16[(ht - 1) * w_in :, :].reshape(1, oW, oc_len)
+        y_last = y_mat[(ht - 1) * w_in :, :].reshape(1, oW, oc_len)
         return ax.dsl.concat(y_head, y_last, dim=0)
 
-    def _scatter_y_mat(y_bf16, rows_idx, out_t, oc_start: int, oc_end: int, oc_blk_u32, ht: int, oc_len: int):
-        y_rows = _extract_y_rows(y_bf16, ht, oc_len)
+    def _scatter_y_rows_bf16(y_rows, rows_idx, out_t, oc_start: int, oc_end: int, oc_blk_u32, ht: int, oc_len: int):
         if full_oc_row_scatter:
             # Contiguous full-channel row scatter: [ht, oW, oc] -> output[oD*oH, oW, oc].
             ax.dsl.select_scatter(y_rows, rows_idx, dim=0, r=out_t.reshape(oD * oH, oW, oc))
@@ -401,37 +594,152 @@ def _conv3d_matmul_body(
                 r=out_t.reshape(oD * oH * oW, oc)[:, oc_start:oc_end],
             )
 
+    def _finalize_and_emit_tile(
+        y_mat,
+        rows_idx,
+        acc_rows_idx,
+        out_t,
+        acc_t,
+        b_ocm,
+        oc_start: int,
+        oc_end: int,
+        oc_blk_u32,
+        ht: int,
+        oc_len: int,
+        ic_w: int,
+        *,
+        static_od: Optional[int] = None,
+        static_oh0: int = 0,
+    ):
+        """Emit final BF16 output (single-wave or final IC wave) or accumulate FP32 partial into ``acc_t``."""
+        is_first_ic = ic_w == 0
+        is_last_ic = ic_w == n_ic_waves - 1
+        if n_ic_waves == 1:
+            if static_od is not None and oc_blk_u32 is None:
+                if ht == 1 or w_in == oW:
+                    ax.dsl.store(
+                        y_mat.reshape(1, 1, ht, oW, oc_len),
+                        r=out_t[:, static_od : static_od + 1, static_oh0 : static_oh0 + ht, :, oc_start:oc_end],
+                    )
+                else:
+                    y_head = y_mat[: (ht - 1) * w_in, :].reshape(1, 1, ht - 1, w_in, oc_len)[:, :, :, :oW, :]
+                    ax.dsl.store(
+                        y_head,
+                        r=out_t[:, static_od : static_od + 1, static_oh0 : static_oh0 + ht - 1, :, oc_start:oc_end],
+                    )
+                    y_last = y_mat[(ht - 1) * w_in :, :].reshape(1, 1, 1, oW, oc_len)
+                    ax.dsl.store(
+                        y_last,
+                        r=out_t[
+                            :, static_od : static_od + 1, static_oh0 + ht - 1 : static_oh0 + ht, :, oc_start:oc_end
+                        ],
+                    )
+            else:
+                y_rows = _extract_y_rows(y_mat, ht, oc_len)
+                _scatter_y_rows_bf16(y_rows, rows_idx, out_t, oc_start, oc_end, oc_blk_u32, ht, oc_len)
+            return
+
+        y_cur = _extract_y_rows(y_mat, ht, oc_len)
+        if not is_first_ic:
+            if static_od is not None:
+                r_s = static_od * oH + static_oh0
+                y_prev = ax.dsl.load(acc_t[r_s : r_s + ht, :, :])
+            else:
+                y_prev = ax.dsl.index_select(acc_t, acc_rows_idx, dim=0)
+            # add: y_prev [ht,oW,oc_len] FP32, y_cur [ht,oW,oc_len] FP32 -> y_cur [ht,oW,oc_len] FP32.
+            y_cur = ax.dsl.add(y_prev, y_cur, output_dtype=ax.fp32)
+
+        if not is_last_ic:
+            if static_od is not None:
+                r_s = static_od * oH + static_oh0
+                ax.dsl.store(y_cur, r=acc_t[r_s : r_s + ht, :, :])
+            else:
+                ax.dsl.select_scatter(y_cur, acc_rows_idx, dim=0, r=acc_t)
+            return
+
+        if has_bias:
+            # add: y_cur [ht,oW,oc_len] FP32, b_ocm [1,1,oc_len] FP32 -> y_bf16_rows [ht,oW,oc_len] BF16.
+            y_bf16_rows = ax.dsl.add(y_cur, b_ocm.reshape(1, 1, oc_len), output_dtype=ax.bf16)
+        else:
+            # cast: y_cur [ht,oW,oc_len] FP32 -> y_bf16_rows [ht,oW,oc_len] BF16.
+            y_bf16_rows = ax.dsl.cast(y_cur, dtype=ax.bf16)
+
+        if static_od is not None and oc_blk_u32 is None:
+            ax.dsl.store(
+                y_bf16_rows.reshape(1, 1, ht, oW, oc_len),
+                r=out_t[:, static_od : static_od + 1, static_oh0 : static_oh0 + ht, :, oc_start:oc_end],
+            )
+        else:
+            _scatter_y_rows_bf16(y_bf16_rows, rows_idx, out_t, oc_start, oc_end, oc_blk_u32, ht, oc_len)
+
     def _emit_static_tile_mm(
-        w_taps, b_ocm, out_t, oc_start: int, oc_end: int, oc_blk_u32, od: int, oh0: int, oh1: int, tag: str
+        w_taps,
+        b_ocm,
+        out_t,
+        acc_t,
+        oc_start: int,
+        oc_end: int,
+        oc_blk_u32,
+        od: int,
+        oh0: int,
+        oh1: int,
+        ic_w: int,
+        in_loop: bool,
+        tag: str,
     ):
         ht = oh1 - oh0
         oc_len = oc_end - oc_start
-        x_ocm, rem_pad = _load_ndhwc_input_tile(
-            x,
-            od0=od,
-            od1=od + 1,
-            oh0=oh0,
-            oh1=oh1,
-            kd=kd,
-            kh=kh,
-            kw=kw,
-            sd=1,
-            sh=1,
-            pf=pf,
-            pb=pb,
-            pt=pt,
-            pbot=pbot,
-            pl=pl,
-            pr=pr,
-            temporal_pad_mode=temporal_pad_mode,
-            spatial_pad_mode=spatial_pad_mode,
-        )
-        r_pf, r_pb, r_pt, r_pbot, r_pl, r_pr = rem_pad
-        x_ocm = _pad_ocm_axis_zero(x_ocm, dim=1, pad_before=r_pf, pad_after=r_pb)
-        x_ocm = _pad_ocm_axis_zero(x_ocm, dim=2, pad_before=r_pt, pad_after=r_pbot)
-        x_ocm = _pad_ocm_axis_zero(x_ocm, dim=3, pad_before=r_pl, pad_after=r_pr)
-        y_bf16 = _run_matmul_taps(x_ocm, w_taps, b_ocm, ht, oc_len)
-        if oc_blk_u32 is not None:
+        h_in = ht + kh - 1
+        ic0 = ic_w * eff_ic_tile
+        if use_shocm_x:
+            row_specs = []
+            for d_i in range(kd):
+                d_src = _resolve_d_src(od - pf + d_i)
+                for h_i in range(h_in):
+                    h_src = _resolve_h_src(oh0 - pt + h_i)
+                    row_specs.append(None if (d_src is None or h_src is None) else d_src * iH + h_src)
+            x_pad_sh = _stage_x_pad_shocm(row_specs, None, ic0, h_in, tag)
+            y_mat = _run_matmul_taps(
+                x_pad_sh.reshape(1, kd, h_in, w_in, eff_ic_tile),
+                w_taps,
+                b_ocm,
+                ht,
+                oc_len,
+                emit_bf16=(n_ic_waves == 1),
+            )
+            if in_loop:
+                _publish_for_readers(x_pad_sh, core_num)
+        else:
+            x_ocm, rem_pad = _load_ndhwc_input_tile(
+                x,
+                od0=od,
+                od1=od + 1,
+                oh0=oh0,
+                oh1=oh1,
+                kd=kd,
+                kh=kh,
+                kw=kw,
+                sd=1,
+                sh=1,
+                pf=pf,
+                pb=pb,
+                pt=pt,
+                pbot=pbot,
+                pl=pl,
+                pr=pr,
+                temporal_pad_mode=temporal_pad_mode,
+                spatial_pad_mode=spatial_pad_mode,
+            )
+            if n_ic_waves > 1:
+                x_ocm = x_ocm[:, :, :, :, ic0 : ic0 + eff_ic_tile]
+            r_pf, r_pb, r_pt, r_pbot, r_pl, r_pr = rem_pad
+            x_ocm = _pad_ocm_axis_zero(x_ocm, dim=1, pad_before=r_pf, pad_after=r_pb)
+            x_ocm = _pad_ocm_axis_zero(x_ocm, dim=2, pad_before=r_pt, pad_after=r_pbot)
+            x_ocm = _pad_ocm_axis_zero(x_ocm, dim=3, pad_before=r_pl, pad_after=r_pr)
+            y_mat = _run_matmul_taps(x_ocm, w_taps, b_ocm, ht, oc_len, emit_bf16=(n_ic_waves == 1))
+
+        c_lane = None
+        if oc_blk_u32 is not None and ic_w == n_ic_waves - 1:
             c_lane = ax.dsl.from_numpy(
                 np.asarray(
                     [((od * oH + oh) * oW + ow) * total_oc_tiles for oh in range(oh0, oh1) for ow in range(oW)],
@@ -439,41 +747,73 @@ def _conv3d_matmul_body(
                 ),
                 prefix=f"{tag}_cl",
             )
-            _scatter_y_mat(y_bf16, c_lane, out_t, oc_start, oc_end, oc_blk_u32, ht, oc_len)
-        else:
-            if ht == 1 or w_in == oW:
-                ax.dsl.store(y_bf16.reshape(1, 1, ht, oW, oc_len), r=out_t[:, od : od + 1, oh0:oh1, :, oc_start:oc_end])
-            else:
-                y_head = y_bf16[: (ht - 1) * w_in, :].reshape(1, 1, ht - 1, w_in, oc_len)[:, :, :, :oW, :]
-                ax.dsl.store(y_head, r=out_t[:, od : od + 1, oh0 : oh1 - 1, :, oc_start:oc_end])
-                y_last = y_bf16[(ht - 1) * w_in :, :].reshape(1, 1, 1, oW, oc_len)
-                ax.dsl.store(y_last, r=out_t[:, od : od + 1, oh1 - 1 : oh1, :, oc_start:oc_end])
+        _finalize_and_emit_tile(
+            y_mat,
+            c_lane,
+            None,
+            out_t,
+            acc_t,
+            b_ocm,
+            oc_start,
+            oc_end,
+            oc_blk_u32,
+            ht,
+            oc_len,
+            ic_w,
+            static_od=od,
+            static_oh0=oh0,
+        )
 
-    def _emit_d_range_mm(w_taps, b_ocm, out_t, oc_start: int, oc_end: int, oc_blk_u32, oh0: int, oh1: int, tag: str):
+    def _emit_d_range_mm(
+        w_taps,
+        b_ocm,
+        out_t,
+        acc_t,
+        oc_start: int,
+        oc_end: int,
+        oc_blk_u32,
+        oh0: int,
+        oh1: int,
+        ic_w: int,
+        tag: str,
+    ):
         oc_len = oc_end - oc_start
         oh_len = oh1 - oh0
-        raw_h0 = oh0 - pt
-        raw_h1 = oh1 - 1 + kh - pt
-        load_h0 = max(0, raw_h0)
-        load_h1 = min(iH, raw_h1)
-        need_pt = load_h0 - raw_h0
-        need_pbot = raw_h1 - load_h1
-        extra_h_top = 0
-        extra_h_bot = 0
-        if spatial_pad_mode == "reflect":
-            if need_pt > 0 and load_h1 < need_pt + 1:
-                extra_h_bot = (need_pt + 1) - load_h1
-                load_h1 = need_pt + 1
-            if need_pbot > 0 and load_h0 > iH - 1 - need_pbot:
-                extra_h_top = load_h0 - (iH - 1 - need_pbot)
-                load_h0 = iH - 1 - need_pbot
-        lh_len = load_h1 - load_h0
+        h_in = oh_len + kh - 1
+        ic0 = ic_w * eff_ic_tile
+        is_last_ic = ic_w == n_ic_waves - 1
 
-        in_lane = ax.dsl.from_numpy(
-            np.asarray([dd * iH + (load_h0 + hh) for dd in range(kd) for hh in range(lh_len)], dtype=np.uint32),
-            prefix=f"{tag}_inl",
-        )
-        if full_oc_row_scatter:
+        if use_shocm_x:
+            row_specs = []
+            for d_i in range(kd):
+                for h_i in range(h_in):
+                    h_src = _resolve_h_src(oh0 - pt + h_i)
+                    row_specs.append(None if h_src is None else d_i * iH + h_src)
+        else:
+            raw_h0 = oh0 - pt
+            raw_h1 = oh1 - 1 + kh - pt
+            load_h0 = max(0, raw_h0)
+            load_h1 = min(iH, raw_h1)
+            need_pt = load_h0 - raw_h0
+            need_pbot = raw_h1 - load_h1
+            extra_h_top = 0
+            extra_h_bot = 0
+            if spatial_pad_mode == "reflect":
+                if need_pt > 0 and load_h1 < need_pt + 1:
+                    extra_h_bot = (need_pt + 1) - load_h1
+                    load_h1 = need_pt + 1
+                if need_pbot > 0 and load_h0 > iH - 1 - need_pbot:
+                    extra_h_top = load_h0 - (iH - 1 - need_pbot)
+                    load_h0 = iH - 1 - need_pbot
+            lh_len = load_h1 - load_h0
+            in_lane = ax.dsl.from_numpy(
+                np.asarray([dd * iH + (load_h0 + hh) for dd in range(kd) for hh in range(lh_len)], dtype=np.uint32),
+                prefix=f"{tag}_inl",
+            )
+
+        if not is_last_ic:
+            out_lane, out_base_t, out_step_t = None, None, None
+        elif full_oc_row_scatter:
             out_lane = ax.dsl.from_numpy(
                 np.asarray([oh0 + hh for hh in range(oh_len)], dtype=np.uint32), prefix=f"{tag}_orl"
             )
@@ -490,6 +830,15 @@ def _conv3d_matmul_body(
             out_base_t = _scalar_i32(d_int_start * oH * oW * total_oc_tiles, f"{tag}_outb")
             out_step_t = _scalar_i32(oH * oW * total_oc_tiles, f"{tag}_outs")
 
+        if n_ic_waves > 1:
+            acc_lane = ax.dsl.from_numpy(
+                np.asarray([oh0 + hh for hh in range(oh_len)], dtype=np.uint32), prefix=f"{tag}_arl"
+            )
+            acc_base_t = _scalar_i32(d_int_start * oH, f"{tag}_ab")
+            acc_step_t = _scalar_i32(oH, f"{tag}_as")
+        else:
+            acc_lane, acc_base_t, acc_step_t = None, None, None
+
         in_base_t = _scalar_i32((d_int_start - pf) * iH, f"{tag}_inb")
         in_step_t = _scalar_i32(iH, f"{tag}_ins")
         d_idx = _scalar_i32(0, f"{tag}_di")
@@ -497,62 +846,129 @@ def _conv3d_matmul_body(
         d_e = _scalar_i32(n_int_d, f"{tag}_de")
         step_1 = _scalar_i32(1, f"{tag}_st")
 
-        def d_body(di, output):
+        def d_body(di, target_buf):
             in_off = ax.dsl.cast(
                 ax.dsl.add(ax.dsl.mul(di, in_step_t, output_dtype=ax.int32), in_base_t, output_dtype=ax.int32),
                 dtype=ax.uint32,
             )
-            out_off = ax.dsl.cast(
-                ax.dsl.add(ax.dsl.mul(di, out_step_t, output_dtype=ax.int32), out_base_t, output_dtype=ax.int32),
-                dtype=ax.uint32,
+            out_rows = (
+                ax.dsl.add(
+                    out_lane,
+                    ax.dsl.cast(
+                        ax.dsl.add(
+                            ax.dsl.mul(di, out_step_t, output_dtype=ax.int32), out_base_t, output_dtype=ax.int32
+                        ),
+                        dtype=ax.uint32,
+                    ),
+                    output_dtype=ax.uint32,
+                )
+                if is_last_ic
+                else None
             )
-            x_ocm = ax.dsl.index_select(x_dh, ax.dsl.add(in_lane, in_off, output_dtype=ax.uint32), dim=0).reshape(
-                1, kd, lh_len, iW, ic
+            acc_rows = (
+                ax.dsl.add(
+                    acc_lane,
+                    ax.dsl.cast(
+                        ax.dsl.add(
+                            ax.dsl.mul(di, acc_step_t, output_dtype=ax.int32), acc_base_t, output_dtype=ax.int32
+                        ),
+                        dtype=ax.uint32,
+                    ),
+                    output_dtype=ax.uint32,
+                )
+                if n_ic_waves > 1
+                else None
             )
-            if need_pt > 0 or need_pbot > 0:
-                if spatial_pad_mode == "reflect":
-                    h_parts = []
-                    for idx_r in range(need_pt, 0, -1):
-                        h_parts.append(x_ocm[:, :, idx_r : idx_r + 1, :, :])
-                    h_parts.append(x_ocm[:, :, extra_h_top : lh_len - extra_h_bot, :, :])
-                    for offset_r in range(1, need_pbot + 1):
-                        idx_r = lh_len - 1 - offset_r
-                        h_parts.append(x_ocm[:, :, idx_r : idx_r + 1, :, :])
-                    x_ocm = ax.dsl.concat(*h_parts, dim=2)
-                else:
-                    x_ocm = _pad_ocm_axis_zero(x_ocm, dim=2, pad_before=need_pt, pad_after=need_pbot)
-            x_ocm = _pad_w(x_ocm)
-            y_bf16 = _run_matmul_taps(x_ocm, w_taps, b_ocm, oh_len, oc_len)
-            _scatter_y_mat(
-                y_bf16,
-                ax.dsl.add(out_lane, out_off, output_dtype=ax.uint32),
-                output,
+            if use_shocm_x:
+                x_pad_sh = _stage_x_pad_shocm(row_specs, in_off, ic0, h_in, f"{tag}_d")
+                y_mat = _run_matmul_taps(
+                    x_pad_sh.reshape(1, kd, h_in, w_in, eff_ic_tile),
+                    w_taps,
+                    b_ocm,
+                    oh_len,
+                    oc_len,
+                    emit_bf16=(n_ic_waves == 1),
+                )
+                _publish_for_readers(x_pad_sh, core_num)
+            else:
+                x_ocm = ax.dsl.index_select(x_dh, ax.dsl.add(in_lane, in_off, output_dtype=ax.uint32), dim=0).reshape(
+                    1, kd, lh_len, iW, ic
+                )
+                if n_ic_waves > 1:
+                    x_ocm = x_ocm[:, :, :, :, ic0 : ic0 + eff_ic_tile]
+                if need_pt > 0 or need_pbot > 0:
+                    if spatial_pad_mode == "reflect":
+                        h_parts = []
+                        for idx_r in range(need_pt, 0, -1):
+                            h_parts.append(x_ocm[:, :, idx_r : idx_r + 1, :, :])
+                        h_parts.append(x_ocm[:, :, extra_h_top : lh_len - extra_h_bot, :, :])
+                        for offset_r in range(1, need_pbot + 1):
+                            idx_r = lh_len - 1 - offset_r
+                            h_parts.append(x_ocm[:, :, idx_r : idx_r + 1, :, :])
+                        x_ocm = ax.dsl.concat(*h_parts, dim=2)
+                    else:
+                        x_ocm = _pad_ocm_axis_zero(x_ocm, dim=2, pad_before=need_pt, pad_after=need_pbot)
+                x_ocm = _pad_w(x_ocm)
+                y_mat = _run_matmul_taps(x_ocm, w_taps, b_ocm, oh_len, oc_len, emit_bf16=(n_ic_waves == 1))
+            _finalize_and_emit_tile(
+                y_mat,
+                out_rows,
+                acc_rows,
+                target_buf if is_last_ic else out_t,
+                acc_t if is_last_ic else target_buf,
+                b_ocm,
                 oc_start,
                 oc_end,
                 oc_blk_u32,
                 oh_len,
                 oc_len,
+                ic_w,
             )
-            return output
+            return target_buf
 
-        ax.dsl.range(d_idx, d_s, d_e, step_1, d_body, out_t)
+        ax.dsl.range(d_idx, d_s, d_e, step_1, d_body, out_t if is_last_ic else acc_t)
 
-    def _emit_h_range_mm(w_taps, b_ocm, out_t, oc_start: int, oc_end: int, oc_blk_u32, od: int, tag: str):
+    def _emit_h_range_mm(
+        w_taps,
+        b_ocm,
+        out_t,
+        acc_t,
+        oc_start: int,
+        oc_end: int,
+        oc_blk_u32,
+        od: int,
+        ic_w: int,
+        tag: str,
+    ):
         oc_len = oc_end - oc_start
         h_in_span = h_tile + kh - 1
-        raw_d0 = od - pf
-        raw_d1 = od + kd - pf
-        load_d0 = max(0, raw_d0)
-        load_d1 = min(iD, raw_d1)
-        need_pf = load_d0 - raw_d0
-        need_pb = raw_d1 - load_d1
-        ld_len = load_d1 - load_d0
+        ic0 = ic_w * eff_ic_tile
+        is_last_ic = ic_w == n_ic_waves - 1
 
-        in_lane = ax.dsl.from_numpy(
-            np.asarray([(load_d0 + dd) * iH + hh for dd in range(ld_len) for hh in range(h_in_span)], dtype=np.uint32),
-            prefix=f"{tag}_inl",
-        )
-        if full_oc_row_scatter:
+        if use_shocm_x:
+            row_specs = []
+            for d_i in range(kd):
+                d_src = _resolve_d_src(od - pf + d_i)
+                for h_i in range(h_in_span):
+                    row_specs.append(None if d_src is None else d_src * iH + h_i)
+        else:
+            raw_d0 = od - pf
+            raw_d1 = od + kd - pf
+            load_d0 = max(0, raw_d0)
+            load_d1 = min(iD, raw_d1)
+            need_pf = load_d0 - raw_d0
+            need_pb = raw_d1 - load_d1
+            ld_len = load_d1 - load_d0
+            in_lane = ax.dsl.from_numpy(
+                np.asarray(
+                    [(load_d0 + dd) * iH + hh for dd in range(ld_len) for hh in range(h_in_span)], dtype=np.uint32
+                ),
+                prefix=f"{tag}_inl",
+            )
+
+        if not is_last_ic:
+            out_lane, out_base_t, out_step_t = None, None, None
+        elif full_oc_row_scatter:
             out_lane = ax.dsl.from_numpy(
                 np.asarray([od * oH + hh for hh in range(h_tile)], dtype=np.uint32), prefix=f"{tag}_orl"
             )
@@ -569,6 +985,15 @@ def _conv3d_matmul_body(
             out_base_t = _scalar_i32(h_int_start * oW * total_oc_tiles, f"{tag}_outb")
             out_step_t = _scalar_i32(h_tile * oW * total_oc_tiles, f"{tag}_outs")
 
+        if n_ic_waves > 1:
+            acc_lane = ax.dsl.from_numpy(
+                np.asarray([od * oH + hh for hh in range(h_tile)], dtype=np.uint32), prefix=f"{tag}_arl"
+            )
+            acc_base_t = _scalar_i32(h_int_start, f"{tag}_ab")
+            acc_step_t = _scalar_i32(h_tile, f"{tag}_as")
+        else:
+            acc_lane, acc_base_t, acc_step_t = None, None, None
+
         in_base_t = _scalar_i32(h_int_start - pt, f"{tag}_inb")
         in_step_t = _scalar_i32(h_tile, f"{tag}_ins")
         h_idx = _scalar_i32(0, f"{tag}_hi")
@@ -576,47 +1001,106 @@ def _conv3d_matmul_body(
         h_e = _scalar_i32(n_int_h, f"{tag}_he")
         step_1 = _scalar_i32(1, f"{tag}_st")
 
-        def h_body(hi, output):
+        def h_body(hi, target_buf):
             in_off = ax.dsl.cast(
                 ax.dsl.add(ax.dsl.mul(hi, in_step_t, output_dtype=ax.int32), in_base_t, output_dtype=ax.int32),
                 dtype=ax.uint32,
             )
-            out_off = ax.dsl.cast(
-                ax.dsl.add(ax.dsl.mul(hi, out_step_t, output_dtype=ax.int32), out_base_t, output_dtype=ax.int32),
-                dtype=ax.uint32,
+            out_rows = (
+                ax.dsl.add(
+                    out_lane,
+                    ax.dsl.cast(
+                        ax.dsl.add(
+                            ax.dsl.mul(hi, out_step_t, output_dtype=ax.int32), out_base_t, output_dtype=ax.int32
+                        ),
+                        dtype=ax.uint32,
+                    ),
+                    output_dtype=ax.uint32,
+                )
+                if is_last_ic
+                else None
             )
-            x_ocm = ax.dsl.index_select(x_dh, ax.dsl.add(in_lane, in_off, output_dtype=ax.uint32), dim=0).reshape(
-                1, ld_len, h_in_span, iW, ic
+            acc_rows = (
+                ax.dsl.add(
+                    acc_lane,
+                    ax.dsl.cast(
+                        ax.dsl.add(
+                            ax.dsl.mul(hi, acc_step_t, output_dtype=ax.int32), acc_base_t, output_dtype=ax.int32
+                        ),
+                        dtype=ax.uint32,
+                    ),
+                    output_dtype=ax.uint32,
+                )
+                if n_ic_waves > 1
+                else None
             )
-            if need_pf > 0 or need_pb > 0:
-                if temporal_pad_mode in ("replicate_symmetric", "replicate_causal"):
-                    x_ocm = _pad_ocm_axis_replicate(x_ocm, dim=1, pad_before=need_pf, pad_after=need_pb)
-                else:
-                    x_ocm = _pad_ocm_axis_zero(x_ocm, dim=1, pad_before=need_pf, pad_after=need_pb)
-            x_ocm = _pad_w(x_ocm)
-            y_bf16 = _run_matmul_taps(x_ocm, w_taps, b_ocm, h_tile, oc_len)
-            _scatter_y_mat(
-                y_bf16,
-                ax.dsl.add(out_lane, out_off, output_dtype=ax.uint32),
-                output,
+            if use_shocm_x:
+                x_pad_sh = _stage_x_pad_shocm(row_specs, in_off, ic0, h_in_span, f"{tag}_h")
+                y_mat = _run_matmul_taps(
+                    x_pad_sh.reshape(1, kd, h_in_span, w_in, eff_ic_tile),
+                    w_taps,
+                    b_ocm,
+                    h_tile,
+                    oc_len,
+                    emit_bf16=(n_ic_waves == 1),
+                )
+                _publish_for_readers(x_pad_sh, core_num)
+            else:
+                x_ocm = ax.dsl.index_select(x_dh, ax.dsl.add(in_lane, in_off, output_dtype=ax.uint32), dim=0).reshape(
+                    1, ld_len, h_in_span, iW, ic
+                )
+                if n_ic_waves > 1:
+                    x_ocm = x_ocm[:, :, :, :, ic0 : ic0 + eff_ic_tile]
+                if need_pf > 0 or need_pb > 0:
+                    if temporal_pad_mode in ("replicate_symmetric", "replicate_causal"):
+                        x_ocm = _pad_ocm_axis_replicate(x_ocm, dim=1, pad_before=need_pf, pad_after=need_pb)
+                    else:
+                        x_ocm = _pad_ocm_axis_zero(x_ocm, dim=1, pad_before=need_pf, pad_after=need_pb)
+                x_ocm = _pad_w(x_ocm)
+                y_mat = _run_matmul_taps(x_ocm, w_taps, b_ocm, h_tile, oc_len, emit_bf16=(n_ic_waves == 1))
+            _finalize_and_emit_tile(
+                y_mat,
+                out_rows,
+                acc_rows,
+                target_buf if is_last_ic else out_t,
+                acc_t if is_last_ic else target_buf,
+                b_ocm,
                 oc_start,
                 oc_end,
                 oc_blk_u32,
                 h_tile,
                 oc_len,
+                ic_w,
             )
-            return output
+            return target_buf
 
-        ax.dsl.range(h_idx, h_s, h_e, step_1, h_body, out_t)
+        ax.dsl.range(h_idx, h_s, h_e, step_1, h_body, out_t if is_last_ic else acc_t)
 
-    def _emit_dh_interior_mm(w_taps, b_ocm, out_t, oc_start: int, oc_end: int, oc_blk_u32, tag: str):
+    def _emit_dh_interior_mm(
+        w_taps,
+        b_ocm,
+        out_t,
+        acc_t,
+        oc_start: int,
+        oc_end: int,
+        oc_blk_u32,
+        ic_w: int,
+        tag: str,
+    ):
         oc_len = oc_end - oc_start
         h_in_span = h_tile + kh - 1
-        in_lane = ax.dsl.from_numpy(
-            np.asarray([dd * iH + hh for dd in range(kd) for hh in range(h_in_span)], dtype=np.uint32),
-            prefix=f"{tag}_inl",
-        )
-        if full_oc_row_scatter:
+        ic0 = ic_w * eff_ic_tile
+        is_last_ic = ic_w == n_ic_waves - 1
+        if use_shocm_x:
+            row_specs = [dd * iH + hh for dd in range(kd) for hh in range(h_in_span)]
+        else:
+            in_lane = ax.dsl.from_numpy(
+                np.asarray([dd * iH + hh for dd in range(kd) for hh in range(h_in_span)], dtype=np.uint32),
+                prefix=f"{tag}_inl",
+            )
+        if not is_last_ic:
+            out_lane, out_base_d, out_step_d, out_step_h = None, None, None, None
+        elif full_oc_row_scatter:
             out_lane = ax.dsl.from_numpy(np.asarray([hh for hh in range(h_tile)], dtype=np.uint32), prefix=f"{tag}_orl")
             out_base_d = _scalar_i32(d_int_start * oH + h_int_start, f"{tag}_obd")
             out_step_d = _scalar_i32(oH, f"{tag}_osd")
@@ -632,6 +1116,14 @@ def _conv3d_matmul_body(
             out_step_d = _scalar_i32(oH * oW * total_oc_tiles, f"{tag}_osd")
             out_step_h = _scalar_i32(h_tile * oW * total_oc_tiles, f"{tag}_osh")
 
+        if n_ic_waves > 1:
+            acc_lane = ax.dsl.from_numpy(np.asarray([hh for hh in range(h_tile)], dtype=np.uint32), prefix=f"{tag}_arl")
+            acc_base_d = _scalar_i32(d_int_start * oH + h_int_start, f"{tag}_abd")
+            acc_step_d = _scalar_i32(oH, f"{tag}_asd")
+            acc_step_h = _scalar_i32(h_tile, f"{tag}_ash")
+        else:
+            acc_lane, acc_base_d, acc_step_d, acc_step_h = None, None, None, None
+
         in_base_d = _scalar_i32((d_int_start - pf) * iH + (h_int_start - pt), f"{tag}_ibd")
         in_step_d = _scalar_i32(iH, f"{tag}_isd")
         in_step_h = _scalar_i32(h_tile, f"{tag}_ish")
@@ -643,55 +1135,133 @@ def _conv3d_matmul_body(
         h_e = _scalar_i32(n_int_h, f"{tag}_he")
         step_1 = _scalar_i32(1, f"{tag}_st")
 
-        def d_body(di, output):
+        def d_body(di, target_buf):
             in_d_off = ax.dsl.add(ax.dsl.mul(di, in_step_d, output_dtype=ax.int32), in_base_d, output_dtype=ax.int32)
-            out_d_off = ax.dsl.add(ax.dsl.mul(di, out_step_d, output_dtype=ax.int32), out_base_d, output_dtype=ax.int32)
+            out_d_off = (
+                ax.dsl.add(ax.dsl.mul(di, out_step_d, output_dtype=ax.int32), out_base_d, output_dtype=ax.int32)
+                if is_last_ic
+                else None
+            )
+            acc_d_off = (
+                ax.dsl.add(ax.dsl.mul(di, acc_step_d, output_dtype=ax.int32), acc_base_d, output_dtype=ax.int32)
+                if n_ic_waves > 1
+                else None
+            )
 
-            def h_body(hi, output):
+            def h_body(hi, target_inner):
                 in_off = ax.dsl.cast(
                     ax.dsl.add(in_d_off, ax.dsl.mul(hi, in_step_h, output_dtype=ax.int32), output_dtype=ax.int32),
                     dtype=ax.uint32,
                 )
-                out_off = ax.dsl.cast(
-                    ax.dsl.add(out_d_off, ax.dsl.mul(hi, out_step_h, output_dtype=ax.int32), output_dtype=ax.int32),
-                    dtype=ax.uint32,
+                out_rows = (
+                    ax.dsl.add(
+                        out_lane,
+                        ax.dsl.cast(
+                            ax.dsl.add(
+                                out_d_off, ax.dsl.mul(hi, out_step_h, output_dtype=ax.int32), output_dtype=ax.int32
+                            ),
+                            dtype=ax.uint32,
+                        ),
+                        output_dtype=ax.uint32,
+                    )
+                    if is_last_ic
+                    else None
                 )
-                x_ocm = ax.dsl.index_select(x_dh, ax.dsl.add(in_lane, in_off, output_dtype=ax.uint32), dim=0).reshape(
-                    1, kd, h_in_span, iW, ic
+                acc_rows = (
+                    ax.dsl.add(
+                        acc_lane,
+                        ax.dsl.cast(
+                            ax.dsl.add(
+                                acc_d_off, ax.dsl.mul(hi, acc_step_h, output_dtype=ax.int32), output_dtype=ax.int32
+                            ),
+                            dtype=ax.uint32,
+                        ),
+                        output_dtype=ax.uint32,
+                    )
+                    if n_ic_waves > 1
+                    else None
                 )
-                x_ocm = _pad_w(x_ocm)
-                y_bf16 = _run_matmul_taps(x_ocm, w_taps, b_ocm, h_tile, oc_len)
-                _scatter_y_mat(
-                    y_bf16,
-                    ax.dsl.add(out_lane, out_off, output_dtype=ax.uint32),
-                    output,
+                if use_shocm_x:
+                    x_pad_sh = _stage_x_pad_shocm(row_specs, in_off, ic0, h_in_span, f"{tag}_dh")
+                    y_mat = _run_matmul_taps(
+                        x_pad_sh.reshape(1, kd, h_in_span, w_in, eff_ic_tile),
+                        w_taps,
+                        b_ocm,
+                        h_tile,
+                        oc_len,
+                        emit_bf16=(n_ic_waves == 1),
+                    )
+                    _publish_for_readers(x_pad_sh, core_num)
+                else:
+                    x_ocm = ax.dsl.index_select(
+                        x_dh, ax.dsl.add(in_lane, in_off, output_dtype=ax.uint32), dim=0
+                    ).reshape(1, kd, h_in_span, iW, ic)
+                    if n_ic_waves > 1:
+                        x_ocm = x_ocm[:, :, :, :, ic0 : ic0 + eff_ic_tile]
+                    x_ocm = _pad_w(x_ocm)
+                    y_mat = _run_matmul_taps(x_ocm, w_taps, b_ocm, h_tile, oc_len, emit_bf16=(n_ic_waves == 1))
+                _finalize_and_emit_tile(
+                    y_mat,
+                    out_rows,
+                    acc_rows,
+                    target_inner if is_last_ic else out_t,
+                    acc_t if is_last_ic else target_inner,
+                    b_ocm,
                     oc_start,
                     oc_end,
                     oc_blk_u32,
                     h_tile,
                     oc_len,
+                    ic_w,
                 )
-                return output
+                return target_inner
 
-            ax.dsl.range(h_idx, zero_i, h_e, step_1, h_body, output)
-            return output
+            ax.dsl.range(h_idx, zero_i, h_e, step_1, h_body, target_buf)
+            return target_buf
 
-        ax.dsl.range(d_idx, zero_i, d_e, step_1, d_body, out_t)
+        ax.dsl.range(d_idx, zero_i, d_e, step_1, d_body, out_t if is_last_ic else acc_t)
 
-    def _emit_all_dh_mm(w_taps, b_ocm, out_t, oc_start: int, oc_end: int, oc_blk_u32, oc_tag: str):
+    def _emit_all_dh_mm(
+        w_taps,
+        b_ocm,
+        out_t,
+        acc_t,
+        oc_start: int,
+        oc_end: int,
+        oc_blk_u32,
+        ic_w: int,
+        in_oc_loop: bool,
+        oc_tag: str,
+    ):
         for ci_d, od in enumerate(d_bound_frames):
             for ci_h, (oh0, oh1) in enumerate(h_bound_ranges):
                 _emit_static_tile_mm(
-                    w_taps, b_ocm, out_t, oc_start, oc_end, oc_blk_u32, od, oh0, oh1, f"{oc_tag}_c{ci_d}_{ci_h}"
+                    w_taps,
+                    b_ocm,
+                    out_t,
+                    acc_t,
+                    oc_start,
+                    oc_end,
+                    oc_blk_u32,
+                    od,
+                    oh0,
+                    oh1,
+                    ic_w,
+                    in_oc_loop,
+                    f"{oc_tag}_c{ci_d}_{ci_h}",
                 )
         if n_int_h > 0:
             for bi, od in enumerate(d_bound_frames):
-                _emit_h_range_mm(w_taps, b_ocm, out_t, oc_start, oc_end, oc_blk_u32, od, f"{oc_tag}_db{bi}")
+                _emit_h_range_mm(
+                    w_taps, b_ocm, out_t, acc_t, oc_start, oc_end, oc_blk_u32, od, ic_w, f"{oc_tag}_db{bi}"
+                )
         if n_int_d > 0:
             for bi, (oh0, oh1) in enumerate(h_bound_ranges):
-                _emit_d_range_mm(w_taps, b_ocm, out_t, oc_start, oc_end, oc_blk_u32, oh0, oh1, f"{oc_tag}_hb{bi}")
+                _emit_d_range_mm(
+                    w_taps, b_ocm, out_t, acc_t, oc_start, oc_end, oc_blk_u32, oh0, oh1, ic_w, f"{oc_tag}_hb{bi}"
+                )
         if n_int_d > 0 and n_int_h > 0:
-            _emit_dh_interior_mm(w_taps, b_ocm, out_t, oc_start, oc_end, oc_blk_u32, f"{oc_tag}_in")
+            _emit_dh_interior_mm(w_taps, b_ocm, out_t, acc_t, oc_start, oc_end, oc_blk_u32, ic_w, f"{oc_tag}_in")
 
     if dyn_oc:
         num_oc_tiles_core = oc_per_core // oc_tile
@@ -705,34 +1275,68 @@ def _conv3d_matmul_body(
         oc_end_t = _scalar_i32(num_oc_tiles_core, "c3m_oce")
         oc_one_t = _scalar_i32(1, "c3m_oc1")
 
-        def oc_body(oi, output):
-            oc_off = ax.dsl.cast(
-                ax.dsl.add(ax.dsl.mul(oi, oc_step_t, output_dtype=ax.int32), oc_base_t, output_dtype=ax.int32),
-                dtype=ax.uint32,
-            )
-            oc_rows = ax.dsl.add(oc_lane, oc_off, output_dtype=ax.uint32)
-            oc_blk_u32 = ax.dsl.cast(ax.dsl.add(oi, oc_blk_base_t, output_dtype=ax.int32), dtype=ax.uint32)
-            w_raw = ax.dsl.index_select(weight_flat, oc_rows, dim=0).reshape(oc_tile, ic, k_vol)
-            w_taps = ax.dsl.transpose(w_raw, perm=(2, 0, 1))
-            b_ocm = (
-                ax.dsl.cast(ax.dsl.index_select(bias, oc_rows, dim=0), dtype=ax.fp32).reshape(1, oc_tile)
-                if has_bias
-                else None
-            )
-            _emit_all_dh_mm(w_taps, b_ocm, output, 0, oc_tile, oc_blk_u32, "c3m_doc")
-            return output
+        if n_ic_waves == 1:
 
-        ax.dsl.range(oc_idx_t, oc_zero_t, oc_end_t, oc_one_t, oc_body, output)
+            def oc_body(oi, output):
+                oc_off = ax.dsl.cast(
+                    ax.dsl.add(ax.dsl.mul(oi, oc_step_t, output_dtype=ax.int32), oc_base_t, output_dtype=ax.int32),
+                    dtype=ax.uint32,
+                )
+                oc_rows = ax.dsl.add(oc_lane, oc_off, output_dtype=ax.uint32)
+                oc_blk_u32 = ax.dsl.cast(ax.dsl.add(oi, oc_blk_base_t, output_dtype=ax.int32), dtype=ax.uint32)
+                w_taps = _load_w_taps_chunked(0, oc_tile, oc_rows, 0, "c3m_doc")
+                b_ocm = (
+                    ax.dsl.cast(ax.dsl.index_select(bias, oc_rows, dim=0), dtype=ax.fp32).reshape(1, oc_tile)
+                    if has_bias
+                    else None
+                )
+                _emit_all_dh_mm(w_taps, b_ocm, output, None, 0, oc_tile, oc_blk_u32, 0, True, "c3m_doc")
+                return output
+
+            ax.dsl.range(oc_idx_t, oc_zero_t, oc_end_t, oc_one_t, oc_body, output)
+        else:
+
+            def oc_body_ic(oi, output, acc_c):
+                oc_off = ax.dsl.cast(
+                    ax.dsl.add(ax.dsl.mul(oi, oc_step_t, output_dtype=ax.int32), oc_base_t, output_dtype=ax.int32),
+                    dtype=ax.uint32,
+                )
+                oc_rows = ax.dsl.add(oc_lane, oc_off, output_dtype=ax.uint32)
+                oc_blk_u32 = ax.dsl.cast(ax.dsl.add(oi, oc_blk_base_t, output_dtype=ax.int32), dtype=ax.uint32)
+                b_ocm = (
+                    ax.dsl.cast(ax.dsl.index_select(bias, oc_rows, dim=0), dtype=ax.fp32).reshape(1, oc_tile)
+                    if has_bias
+                    else None
+                )
+                for ic_w in range(n_ic_waves):
+                    w_taps = _load_w_taps_chunked(0, oc_tile, oc_rows, ic_w, f"c3m_doc_ic{ic_w}")
+                    _emit_all_dh_mm(
+                        w_taps, b_ocm, output, acc_c, 0, oc_tile, oc_blk_u32, ic_w, True, f"c3m_doc_ic{ic_w}"
+                    )
+                return output, acc_c
+
+            ax.dsl.range(oc_idx_t, oc_zero_t, oc_end_t, oc_one_t, oc_body_ic, output, acc_core_base)
     else:
         for oc_idx, oc_start in enumerate(range(core_oc_start, core_oc_end, oc_tile)):
             oc_end = min(oc_start + oc_tile, core_oc_end)
             oc_len = oc_end - oc_start
-            w_raw = ax.dsl.load(weight_flat[oc_start:oc_end, :]).reshape(oc_len, ic, k_vol)
-            w_taps = ax.dsl.transpose(w_raw, perm=(2, 0, 1))
             b_ocm = (
                 ax.dsl.cast(ax.dsl.load(bias[oc_start:oc_end]), dtype=ax.fp32).reshape(1, oc_len) if has_bias else None
             )
-            _emit_all_dh_mm(w_taps, b_ocm, output, oc_start, oc_end, None, f"c3m_oc{oc_idx}")
+            for ic_w in range(n_ic_waves):
+                w_taps = _load_w_taps_chunked(oc_start, oc_len, None, ic_w, f"c3m_oc{oc_idx}_ic{ic_w}")
+                _emit_all_dh_mm(
+                    w_taps,
+                    b_ocm,
+                    output,
+                    acc_core_base,
+                    oc_start,
+                    oc_end,
+                    None,
+                    ic_w,
+                    False,
+                    f"c3m_oc{oc_idx}_ic{ic_w}",
+                )
 
     return output
 
@@ -756,6 +1360,8 @@ def conv3d_ndhwc_kernel(
     d_tile,
     h_tile,
     has_bias,
+    ic_tile=0,
+    acc_workspace=None,
 ):
     """4-core OCM-tiled BF16 Conv3D (``group=1``) in ``NDHWC`` layout."""
     core_id = ax.program_id(0)
@@ -786,6 +1392,8 @@ def conv3d_ndhwc_kernel(
             has_bias,
             core_id,
             core_num,
+            ic_tile=ic_tile,
+            acc_workspace=acc_workspace,
         )
 
     # Prefer sharding OC across cores for disjoint channel writes with zero
@@ -1578,13 +2186,16 @@ def _auto_conv3d_tiles(
     if _use_conv3d_matmul_path(x_shape, w_shape, stride):
         k_vol = kd * kh * kw
         d_sharded = _conv3d_matmul_is_d_sharded(oD, oc, ic, k_vol, core_num)
-        oc_per_core = oc if d_sharded else (oc // core_num if (oc >= core_num and oc % core_num == 0) else oc)
-        # Flattened [oc_tile, ic * k_vol] has contiguous BF16 layout with zero 5D alignment bloat.
-        bytes_per_oc_mm = max(ic * k_vol * 2, 1)
+        oc_sharded = (not d_sharded) and (oc >= core_num and oc % core_num == 0)
+        oc_per_core = oc if d_sharded else (oc // core_num if oc_sharded else oc)
+        ic_len = _auto_conv3d_ic_tile(x_shape, w_shape, stride, padding, core_num, oc_tile)
+        # Flattened [oc_tile, ic_len * k_vol] has contiguous BF16 layout with zero 5D alignment bloat.
+        bytes_per_oc_mm = max(ic_len * k_vol * 2, 1)
+        max_oc_cap = 256 if d_sharded else 128
         if oc_tile is None:
-            max_oc = min(oc_per_core, max(1, CONV3D_MATMUL_WEIGHT_BYTES // bytes_per_oc_mm), 128)
+            max_oc = min(oc_per_core, max(1, CONV3D_MATMUL_WEIGHT_BYTES // bytes_per_oc_mm), max_oc_cap)
             chosen = None
-            for cand in (128, 64, 32, 16, 8, 4, 2, 1):
+            for cand in (256, 128, 64, 32, 16, 8, 4, 2, 1):
                 if cand <= max_oc and oc_per_core % cand == 0:
                     chosen = cand
                     break
@@ -1595,21 +2206,34 @@ def _auto_conv3d_tiles(
                         break
             oc_tile = chosen if chosen is not None else max_oc
         oc_tile = max(1, min(oc_tile, oc_per_core))
+        ic_len = _auto_conv3d_ic_tile(x_shape, w_shape, stride, padding, core_num, oc_tile)
         w_in = oW + kw - 1
+        w_taps_b = oc_tile * ic_len * k_vol * 2
+        priv_act_budget = min(CONV3D_MATMUL_ACT_BYTES, max(900_000, CONV3D_MATMUL_TOTAL_OCM_BYTES - w_taps_b))
+        n_ic_waves = ic // ic_len
 
-        def _mm_act_peak(ht: int) -> int:
+        def _mm_fits(ht: int) -> bool:
             h_in = ht + kh - 1
-            x_pad_b = kd * h_in * w_in * ic * 2
+            x_pad_b = kd * h_in * w_in * ic_len * 2
             m_span = (ht - 1) * w_in + oW
             y_acc_b = m_span * oc_tile * 4
-            return 2 * x_pad_b + y_acc_b
+            if oc_sharded and core_num > 1 and x_pad_b <= CONV3D_MATMUL_SHOCM_X_BYTES:
+                max_rows_core = (kd * h_in + core_num - 1) // core_num
+                x_loc_pad_b = max_rows_core * w_in * ic_len * 2
+                x_loc_raw_b = max_rows_core * iW * ic * 2
+                load_peak = x_loc_raw_b + x_loc_pad_b
+                y_peak = y_acc_b + (ht * oW * oc_tile * 4 if n_ic_waves > 1 else 0)
+                return max(load_peak, y_peak) <= priv_act_budget
+            x_raw_b = kd * h_in * iW * ic * 2
+            y_peak = y_acc_b + (ht * oW * oc_tile * 4 if n_ic_waves > 1 else 0)
+            return max(x_raw_b + x_pad_b, x_pad_b + y_peak) <= priv_act_budget
 
         if h_tile is None:
             h_tile = 1
             lo, hi = 1, oH
             while lo <= hi:
                 mid = (lo + hi) // 2
-                if _mm_act_peak(mid) <= CONV3D_MATMUL_ACT_BYTES:
+                if _mm_fits(mid):
                     h_tile = mid
                     lo = mid + 1
                 else:
@@ -1726,6 +2350,8 @@ def run_conv3d_ndhwc(
     ot, dt, ht = _auto_conv3d_tiles(
         tuple(x_c.shape), tuple(w_c.shape), stride, padding, core_num, oc_tile, d_tile, h_tile
     )
+    ic_t = _auto_conv3d_ic_tile(tuple(x_c.shape), tuple(w_c.shape), stride, padding, core_num, ot)
+    acc_ws = torch.empty((core_num, oD * oH, oW, ot), dtype=torch.float32, device=x_c.device) if ic_t < ic else None
     ensure_brun_session()
     conv3d_ndhwc_kernel[core_num](
         x_c,
@@ -1740,6 +2366,8 @@ def run_conv3d_ndhwc(
         dt,
         ht,
         bool(has_bias),
+        int(ic_t),
+        acc_ws,
     )
     return out
 

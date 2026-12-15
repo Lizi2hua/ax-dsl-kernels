@@ -77,12 +77,21 @@ def run_te_cond_proj(x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor) 
 
 
 def load_te_refiner_weights(shared_pt: str, device: str = "axera") -> dict:
-    """Stage the refiner weights from ``shared.pt`` onto ``device`` (bf16)."""
+    """Stage the refiner weights from ``shared.pt`` onto ``device`` (bf16).
+
+    Staged serving reads the pack into the weight arena instead; the returned
+    tree is only valid until the arena rewinds, so callers must not cache it
+    across a phase exit.
+    """
     from safetensors.torch import load_file
-    from .cmm_weights import load_pack, pack_root
+    from .arena import ensure_h3_arenas
+    from .cmm_weights import load_pack, load_pack_into, pack_root
 
     root = pack_root(device)
     if root:
+        weight_arena, _ = ensure_h3_arenas()
+        if weight_arena is not None:
+            return load_pack_into(weight_arena, root / "refiner.st")
         return load_pack(root / "refiner.st", device)
 
     sh = load_file(shared_pt)
@@ -170,7 +179,14 @@ def run_te_refiner_dsl(
             )
         for index, hidden in enumerate(hidden_chunks):
             minimax_h3_refiner_attention[core_num](
-                queries[index], keys, values, controls[:1], controls[1:], out, scratch, branch
+                queries[index],
+                keys,
+                values,
+                controls[:1],
+                controls[1:],
+                out,
+                scratch,
+                branch,
             )
             output = torch.empty_like(hidden)
             minimax_h3_refiner_mlp[core_num](hidden, branch, norm2, fc1, fc2, residual, ffn, output)
