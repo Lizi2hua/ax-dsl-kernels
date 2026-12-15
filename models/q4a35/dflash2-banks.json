@@ -1,0 +1,312 @@
+{
+  "format": 1,
+  "checkpoint": "RadixArk/Qwen4-35B-A3B-Dflash2",
+  "block_size": 8,
+  "mask_token_id": 248077,
+  "sliding_window": 2048,
+  "rope_theta": 10000000,
+  "target_layer_ids": [
+    19,
+    23,
+    27,
+    31,
+    35
+  ],
+  "selector_rank": 256,
+  "selector_top_k": 16,
+  "kernels": {
+    "draft": "qwen4_dflash2_draft_fused_v248320.axmodel",
+    "ctx_prefill": "qwen4_dflash2_ctx_prefill_c256.axmodel",
+    "verify8": "qwen4_verify8_fused_v248320.axmodel",
+    "tap_prefill": "qwen4_dflash2_tap_prefill_c256.axmodel",
+    "lm_head8": "qwen4_lm_head8_v248320.axmodel"
+  },
+  "npu_banks": {
+    "dflash_fc_w": {
+      "off": 0,
+      "bytes": 41943040,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2048,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "hidden_norm_w": {
+      "off": 41943040,
+      "bytes": 4096,
+      "dtype": "bf16",
+      "shape": [
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "input_norm_w": {
+      "off": 41947136,
+      "bytes": 20480,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "post_norm_w": {
+      "off": 41967616,
+      "bytes": 20480,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "q_norm_w": {
+      "off": 41988096,
+      "bytes": 1280,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        128
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "k_norm_w": {
+      "off": 41989376,
+      "bytes": 1280,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        128
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "attn_conv_base": {
+      "off": 41990656,
+      "bytes": 81920,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2,
+        2,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "mlp_conv_base": {
+      "off": 42072576,
+      "bytes": 81920,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2,
+        2,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "k_proj_w": {
+      "off": 42154496,
+      "bytes": 5242880,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        256,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "v_proj_w": {
+      "off": 47397376,
+      "bytes": 5242880,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        256,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "q_proj_w": {
+      "off": 52640256,
+      "bytes": 41943040,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2048,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "o_proj_w": {
+      "off": 94583296,
+      "bytes": 41943040,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        2048,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "gate_proj_w": {
+      "off": 136526336,
+      "bytes": 62914560,
+      "dtype": "fp8",
+      "shape": [
+        5,
+        6144,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "gate_proj_s": {
+      "off": 199440896,
+      "bytes": 1966080,
+      "dtype": "e8m0",
+      "shape": [
+        5,
+        6144,
+        64
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "up_proj_w": {
+      "off": 201406976,
+      "bytes": 62914560,
+      "dtype": "fp8",
+      "shape": [
+        5,
+        6144,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "up_proj_s": {
+      "off": 264321536,
+      "bytes": 1966080,
+      "dtype": "e8m0",
+      "shape": [
+        5,
+        6144,
+        64
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "down_proj_w": {
+      "off": 266287616,
+      "bytes": 62914560,
+      "dtype": "fp8",
+      "shape": [
+        5,
+        2048,
+        6144
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "down_proj_s": {
+      "off": 329202176,
+      "bytes": 1966080,
+      "dtype": "e8m0",
+      "shape": [
+        5,
+        2048,
+        192
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "attn_conv_w": {
+      "off": 331168256,
+      "bytes": 10485760,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        512,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "mlp_conv_w": {
+      "off": 341654016,
+      "bytes": 10485760,
+      "dtype": "bf16",
+      "shape": [
+        5,
+        512,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "final_norm_w": {
+      "off": 352139776,
+      "bytes": 4096,
+      "dtype": "bf16",
+      "shape": [
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "sel_hidden_w": {
+      "off": 352143872,
+      "bytes": 1048576,
+      "dtype": "bf16",
+      "shape": [
+        256,
+        2048
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "lm_head_w": {
+      "off": 353192448,
+      "bytes": 254279680,
+      "dtype": "fp4",
+      "shape": [
+        248320,
+        1024
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "lm_head_s": {
+      "off": 607472128,
+      "bytes": 31784960,
+      "dtype": "fp8",
+      "shape": [
+        248320,
+        128
+      ],
+      "file": "dflash2-npu-banks.bin"
+    },
+    "lm_head_s2": {
+      "off": 639257088,
+      "bytes": 4,
+      "dtype": "f32",
+      "shape": [
+        1
+      ],
+      "file": "dflash2-npu-banks.bin"
+    }
+  },
+  "cpu_banks": {
+    "pred_codebook": {
+      "off": 0,
+      "bytes": 127139840,
+      "dtype": "bf16",
+      "shape": [
+        248320,
+        256
+      ],
+      "file": "dflash2-selector-cpu.bin"
+    },
+    "succ_codebook": {
+      "off": 127139840,
+      "bytes": 127139840,
+      "dtype": "bf16",
+      "shape": [
+        248320,
+        256
+      ],
+      "file": "dflash2-selector-cpu.bin"
+    }
+  }
+}
