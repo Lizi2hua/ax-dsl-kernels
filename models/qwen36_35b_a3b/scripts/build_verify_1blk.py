@@ -23,7 +23,7 @@ from scripts.build_mixed_decode import build_256k_multislot_metadata
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["apply", "1x8", "2x8", "4x8", "4x8_fp32", "1x8_full", "2x8_full"])
+    ap.add_argument("--mode", required=True, choices=["apply", "1x8", "2x8", "4x8", "4x8_fp32", "1x8_full", "2x8_full", "1x8_full_fp32", "2x8_full_fp32"])
     ap.add_argument("--max-slots", type=int, default=16)
     ap.add_argument("--pages", type=int, default=1024)
     ap.add_argument("--out", default=f"{ROOT}/out")
@@ -48,9 +48,9 @@ def main():
         )
         dst = out_dir / "qwen36_gdn_apply_t8_bf16.axmodel"
     else:
-        is_full = args.mode.endswith("_full")
-        is_fp32_u = args.mode == "4x8_fp32"
-        S = {"1x8": 1, "2x8": 2, "4x8": 4, "4x8_fp32": 4, "1x8_full": 1, "2x8_full": 2}[args.mode]
+        is_full = "_full" in args.mode
+        is_fp32_u = args.mode.endswith("_fp32")
+        S = {"1x8": 1, "2x8": 2, "4x8": 4, "4x8_fp32": 4, "1x8_full": 1, "2x8_full": 2, "1x8_full_fp32": 1, "2x8_full_fp32": 2}[args.mode]
         ROWS = S * T
         layout, banks = build_256k_multislot_metadata(nb=NB, max_slots=args.max_slots, pages=args.pages)
         if not is_full:
@@ -66,9 +66,14 @@ def main():
             slot_kw[f"du{s}"] = torch.empty((GDN_L, T, VH, VD), dtype=u_dt)
             slot_kw[f"dk{s}"] = torch.empty((GDN_L, T, VH, KD), dtype=torch.bfloat16)
             slot_kw[f"dg{s}"] = torch.empty((GDN_L, T, VH), dtype=torch.float32)
-            slot_kw[f"cqsnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
-            slot_kw[f"cksnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
-            slot_kw[f"cvsnap{s}"] = torch.empty((GDN_L, T, 3, VH * VD), dtype=torch.bfloat16)
+            if os.environ.get("AX_VERIFY_SNAP_CONTIG", "1") != "0":
+                slot_kw[f"cqsnap{s}"] = torch.empty((GDN_L, T + 2, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cksnap{s}"] = torch.empty((GDN_L, T + 2, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cvsnap{s}"] = torch.empty((GDN_L, T + 2, VH * VD), dtype=torch.bfloat16)
+            else:
+                slot_kw[f"cqsnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cksnap{s}"] = torch.empty((GDN_L, T, 3, KH * KD), dtype=torch.bfloat16)
+                slot_kw[f"cvsnap{s}"] = torch.empty((GDN_L, T, 3, VH * VD), dtype=torch.bfloat16)
             slot_kw[f"dflash_taps{s}"] = torch.zeros((9, T, H), dtype=torch.bfloat16)
         extra = dict(valid_tokens=torch.tensor([ROWS], dtype=torch.int32)) if S == 4 else {}
         if is_full:
@@ -94,7 +99,7 @@ def main():
             **slot_kw,
             **banks,
         )
-        tag = "bf16" if is_full else ("1blk_fp32" if is_fp32_u else "1blk_bf16")
+        tag = ("full_fp32" if is_fp32_u else "bf16") if is_full else ("1blk_fp32" if is_fp32_u else "1blk_bf16")
         dst = out_dir / f"qwen36_verify_dflash_{S}x8_{tag}_s{args.max_slots}_256k_fp8kv.axmodel"
 
     shutil.copy2(str(compiled), dst)

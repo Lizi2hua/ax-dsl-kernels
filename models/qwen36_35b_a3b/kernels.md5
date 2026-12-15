@@ -11,7 +11,7 @@ e682abc696a20ec20b47fc22619c7479      684746  prefill.gdn128            sgl35_gd
 5f8a03fefb197401cf73c1c2745045a1      753959  prefill.attn4096          sgl35_flash4096.axmodel
 e2e20507416f10f6bacec8f39f5b9467      623012  prefill.moev              sgl35_moe4096v.axmodel
 a034baf668975d56f1378626cb4d8ec2     1331441  lm_head.gemm              mul_mat_mx4_n248320_k2048_npu4.axmodel
-a354184c8dca5de958d14285d22a6ac9    24615374  decode.verify             qwen36_verify_dflash_t8_256k_fp8kv.axmodel
+a728240ee7e0c1eb344e50bafe4f4ccf    35774845  decode.verify             qwen36_verify_dflash_1x8_full_fp32_s16_256k_fp8kv.axmodel
 ff1e6bdc24606dd39dc29c0e6946fc2b       92303  gdn.apply                 qwen36_gdn_apply_t8.axmodel
 fd409ad118653b567395e02a39322ced        6536  vocab_embedding_1         vocab_embedding_1.axmodel
 7500a50515c0f202ed96519549c38edf        7695  vocab_embedding_4096      vocab_embedding_4096.axmodel
@@ -19,12 +19,12 @@ ecf91ec501e6c7bad7c4befca854185e     7363736  dflash.draft              qwen36_d
 f844a788ebcd3b3254587e0d2b0a0c67      147233  dflash.ctx_prefill        qwen36_dflash_ctx_prefill256_p512.axmodel
 d286017106e00faf1c5fc3824eeed83e      102976  dflash.fc                 qwen36_dflash_fc_t8.axmodel
 2e9c9383ec9fcfd21e21484177dc5950     1110918  dflash.fc_prefill         qwen36_dflash_fc_t256.axmodel
-1a5802940e030fe70aed1acc162d6de9    29270412  decode.batch              qwen36_batch_decode_b8_s16_256k_fp8kv.axmodel
-528ba821340b5a50a9a896a8af87e288    35683211  decode.verify.batch       qwen36_verify_dflash_2x8_s16_256k_fp8kv.axmodel
+428126f12154989355140d0a9f722279    28545836  decode.batch              qwen36_batch_decode_b8_s16_256k_fp8kv.axmodel
+e71c11aa20bc997e78c3154cbe21764d    49507715  decode.verify.batch       qwen36_verify_dflash_2x8_full_fp32_s16_256k_fp8kv.axmodel
 c8c8672462ffa8fd392e83b5fbeba76c     1887504  lm_head.verify16          qwen36_lm_head_verify_m16.axmodel
 a57df08ea363d6d87774356eaa629a27     4334825  dflash.draft4             qwen36_dflash2_draft_4x8_p512_v248320.axmodel
 31e29b06a1140f3888f9a9f4a282e20a    13167519  mixed.step                qwen36_mixed_step_t256_1blk_s16_256k_fp8kv.axmodel
-4ed76e292f6879e5e8c85895cbc09090     7793396  decode.verify.batch4      qwen36_verify_dflash_4x8_1blk_fp32_s16_256k_fp8kv.axmodel
+fb133920c61b73f6a28e5e4c64849d51     7599868  decode.verify.batch4      qwen36_verify_dflash_4x8_1blk_fp32_s16_256k_fp8kv.axmodel
 13b858ec7ff3ea45fc808ac3094cd456     9119415  mixed.step.t128           qwen36_mixed_step_t128_1blk_s16_256k_fp8kv.axmodel
 ca2a3aa52fd389eac8334f9a7b2aeaf8     1966213  prefill.gdn3840           sgl35_gdn3840.axmodel
 481ad5abb148fd37638ea3d8f329e480      755879  prefill.attn3840          sgl35_flash3840.axmodel

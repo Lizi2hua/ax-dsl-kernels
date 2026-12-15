@@ -9,6 +9,12 @@ speculative decoding. Used by `llama.cpp` adapters `qwen35_moe_sgl` and `dflash`
 - **Weight sharing**: All custom multi-batch, verify, and mixed-step kernels share the exact
   184 NVFP4 runtime weight banks zero-copy with `sgl35_decode` and `prefill.*`.
 - **Isolation**: Built purely under `models/qwen36_35b_a3b/` without modifying `ax-kernels`.
+- **Core-Pair Split-KV & Compact Conv1D Snapshots**:
+  - `decode.verify`, `decode.verify.batch`, `decode.verify.batch4` use Core-Pair Split-KV
+    (`AX_VERIFY_SPLIT_KV=1`), FP32 `du/pu`, in-kernel Conv1D restore, and compact `[30, 10, C]`
+    Conv1D snapshots (`AX_VERIFY_SNAP_CONTIG=1`, `-58.3%` snapshot DDR writes, `-110 MB` CMM).
+  - `decode.batch` uses Batch-Hoisted Core-Pair Split-KV (`AX_BDEC_SPLIT_KV=1`, `320 -> 20`
+    cross-core barriers across 10 GQA layers, `-18.2%` latency at `128K` total KV).
 
 ## Directory Layout
 
@@ -24,8 +30,9 @@ speculative decoding. Used by `llama.cpp` adapters `qwen35_moe_sgl` and `dflash`
 
 | role | kernel file | builder |
 |---|---|---|
-| `decode.batch` | `qwen36_batch_decode_b8_s16_256k_fp8kv.axmodel` | `scripts/build_mixed_decode.py` |
-| `decode.verify.batch` | `qwen36_verify_dflash_2x8_s16_256k_fp8kv.axmodel` | `scripts/build_verify_dflash_multi.py --slots 2` |
+| `decode.batch` | `qwen36_batch_decode_b8_s16_256k_fp8kv.axmodel` | `scripts/build_mixed_decode.py --rows 8` |
+| `decode.verify` | `qwen36_verify_dflash_1x8_full_fp32_s16_256k_fp8kv.axmodel` | `scripts/build_verify_1blk.py --mode 1x8_full_fp32` |
+| `decode.verify.batch` | `qwen36_verify_dflash_2x8_full_fp32_s16_256k_fp8kv.axmodel` | `scripts/build_verify_1blk.py --mode 2x8_full_fp32` |
 | `decode.verify.batch4` | `qwen36_verify_dflash_4x8_1blk_fp32_s16_256k_fp8kv.axmodel` | `scripts/build_verify_1blk.py --mode 4x8_fp32` |
 | `mixed.step.t128` | `qwen36_mixed_step_t128_1blk_s16_256k_fp8kv.axmodel` | `scripts/build_mixed_step.py --rows 128` |
 | `mixed.step` | `qwen36_mixed_step_t256_1blk_s16_256k_fp8kv.axmodel` | `scripts/build_mixed_step.py --rows 256` |
@@ -53,4 +60,8 @@ python3 scripts/check_dflash_draft_multi_pyrun.py
 python3 scripts/check_mixed_step_crun.py
 python3 scripts/check_verify_1blk_crun.py
 python3 scripts/check_moe_valid_tokens_crun.py
+python3 scripts/check_split_kv_unit.py
+python3 scripts/check_split_kv_verify.py
+python3 scripts/check_bdec_split_kv_crun.py
+python3 scripts/check_conv_snap_contig_crun.py
 ```
