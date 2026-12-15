@@ -11,7 +11,9 @@ Wave 4C + 4D bandwidth & architecture upgrades:
 """
 from __future__ import annotations
 
+import os
 import numpy as np
+_USE_WY_PROLOGUE = os.environ.get("AX_VERIFY_WY_PROLOGUE", "1") != "0"
 import axnn.dsl as ax
 from axnn.dsl import parallel as axd
 
@@ -276,26 +278,65 @@ def gdn_verify_1blk_impl(
             value_heads_per_core, key_dim, value_dim
         )
 
-        def prologue_step(pi, st):
-            pu_t = gather_rows(pu_in[:, slice_value_head, :].reshape(-1, value_heads_per_core * value_dim), pi, dim=0, banks=req_banks).reshape(value_heads_per_core, 1, value_dim)
-            pk_t = gather_rows(pk_in[:, slice_value_head, :].reshape(-1, value_heads_per_core * key_dim), pi, dim=0, banks=req_banks).reshape(value_heads_per_core, key_dim, 1)
-            pg_t = gather_rows(pg_in[:, slice_value_head].reshape(-1, value_heads_per_core), pi, dim=0, banks=req_banks).reshape(value_heads_per_core, 1, 1)
-            st = ax.dsl.mul(ax.dsl.exp(pg_t, output_dtype=ax.fp32), st, output_dtype=ax.fp32)
-            st = ax.dsl.add(st, ax.dsl.mul(pk_t, pu_t, output_dtype=ax.fp32), output_dtype=ax.fp32)
-            return (st,)
+        if _USE_WY_PROLOGUE:
+            # Cube-engine WY-Matmul GDN prologue: S_n = exp(G_tot) * S_0 + K_scaled^T @ U
+            # Replaces nprev_s sequential [8,128,128] FP32 outer products + 3*nprev_s tiny gathers
+            # with 3 contiguous DMA loads + 1 NPU cube matmul + 1 FMA (only runs when nprev_s > 0).
+            t_idx_pro = ax.dsl.from_numpy(np.arange(slot_tokens, dtype=np.int32))
+            def _wy_prologue(_, st):
+                pu_all = load_tile(pu_in[:, slice_value_head, :], banks=req_banks)
+                pk_all = load_tile(pk_in[:, slice_value_head, :], banks=req_banks)
+                pg_all = load_tile(pg_in[:, slice_value_head], banks=req_banks)
+                rem_t = ax.dsl.sub(nprev_s, t_idx_pro, output_dtype=ax.int32)
+                mask_t = ax.dsl.cast(ax.dsl.minimum(ax.dsl.maximum(rem_t, zero), one), dtype=ax.fp32)
+                pg_ht = ax.dsl.transpose(pg_all, perm=(1, 0))
+                pg_masked = ax.dsl.mul(pg_ht, mask_t.reshape(1, slot_tokens), output_dtype=ax.fp32)
+                g_cum_p = ax.dsl.cumsum(pg_masked, dim=1, output_dtype=ax.fp32)
+                g_tot = g_cum_p[:, slot_tokens - 1 : slot_tokens]
+                decay_ht = ax.dsl.mul(
+                    ax.dsl.exp(ax.dsl.sub(g_tot, g_cum_p, output_dtype=ax.fp32), output_dtype=ax.fp32),
+                    mask_t.reshape(1, slot_tokens),
+                    output_dtype=ax.fp32,
+                )
+                pk_ht = ax.dsl.transpose(pk_all, perm=(1, 0, 2))
+                pk_scaled = ax.dsl.mul(pk_ht, decay_ht.reshape(value_heads_per_core, slot_tokens, 1), output_dtype=ax.bf16)
+                pk_scaled_T = ax.dsl.transpose(pk_scaled, perm=(0, 2, 1))
+                pu_ht = ax.dsl.transpose(pu_all, perm=(1, 0, 2))
+                pu_bf16 = pu_ht if pu_ht.dtype == ax.bf16 else ax.dsl.cast(pu_ht, dtype=ax.bf16)
+                delta_st = ax.dsl.matmul(pk_scaled_T, pu_bf16, output_dtype=ax.fp32)
+                st = ax.dsl.add(
+                    ax.dsl.mul(st, ax.dsl.exp(g_tot, output_dtype=ax.fp32).reshape(value_heads_per_core, 1, 1), output_dtype=ax.fp32),
+                    delta_st,
+                    output_dtype=ax.fp32,
+                )
+                store_tile(
+                    st.reshape(1, value_heads_per_core, key_dim, value_dim),
+                    r=req_attn["state_in"][:, slice_value_head, :, :],
+                    banks=req_banks,
+                )
+                return (st,)
 
-        (state,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, nprev_s, one, prologue_step, state, unroll_factor=1)
+            (state,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, has_prev, one, _wy_prologue, state, unroll_factor=1)
+        else:
+            def prologue_step(pi, st):
+                pu_t = gather_rows(pu_in[:, slice_value_head, :].reshape(-1, value_heads_per_core * value_dim), pi, dim=0, banks=req_banks).reshape(value_heads_per_core, 1, value_dim)
+                pk_t = gather_rows(pk_in[:, slice_value_head, :].reshape(-1, value_heads_per_core * key_dim), pi, dim=0, banks=req_banks).reshape(value_heads_per_core, key_dim, 1)
+                pg_t = gather_rows(pg_in[:, slice_value_head].reshape(-1, value_heads_per_core), pi, dim=0, banks=req_banks).reshape(value_heads_per_core, 1, 1)
+                st = ax.dsl.mul(ax.dsl.exp(pg_t, output_dtype=ax.fp32), st, output_dtype=ax.fp32)
+                st = ax.dsl.add(st, ax.dsl.mul(pk_t, pu_t, output_dtype=ax.fp32), output_dtype=ax.fp32)
+                return (st,)
 
-        # Only write updated state back to DDR when nprev_s > 0 (saves 60 MB/slot on first & padded slots!).
-        def _store_st(_, st_dummy):
-            store_tile(
-                state.reshape(1, value_heads_per_core, key_dim, value_dim),
-                r=req_attn["state_in"][:, slice_value_head, :, :],
-                banks=req_banks,
-            )
-            return (st_dummy,)
+            (state,) = ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, nprev_s, one, prologue_step, state, unroll_factor=1)
 
-        ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, has_prev, one, _store_st, zero, unroll_factor=1)
+            def _store_st(_, st_dummy):
+                store_tile(
+                    state.reshape(1, value_heads_per_core, key_dim, value_dim),
+                    r=req_attn["state_in"][:, slice_value_head, :, :],
+                    banks=req_banks,
+                )
+                return (st_dummy,)
+
+            ax.dsl.range(ax.dsl.zeros((1,), ax.int32), zero, has_prev, one, _store_st, zero, unroll_factor=1)
 
         a_h = ax.dsl.transpose(a_all[:, rs, :].reshape(slot_tokens, value_heads_per_core), perm=(1, 0)).reshape(value_heads_per_core, slot_tokens, 1)
         b_h = ax.dsl.transpose(b_all[:, rs, :].reshape(slot_tokens, value_heads_per_core), perm=(1, 0)).reshape(value_heads_per_core, slot_tokens, 1)
