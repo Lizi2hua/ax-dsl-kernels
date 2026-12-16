@@ -10,6 +10,7 @@ import onnx
 ROLES = {
     "prefill": "{prefix}_prefill4096.axmodel",
     "decode": "{prefix}_decode1.axmodel",
+    "decode.batch": "{prefix}_batch_decode8.axmodel",
     "audio.enc": "{prefix}_audio_enc.axmodel",
 }
 

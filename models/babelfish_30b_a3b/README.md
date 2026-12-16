@@ -1,6 +1,6 @@
 # Babelfish-30B-A3B (`babelfish_30b_a3b`, AX8860, 4 cores)
 
-AX8860 4-core DSL kernels for Timekettle Babelfish-30B-A3B (`Qwen3OmniMoeForConditionalGeneration`,
+AX8860 4-core DSL kernels for Babelfish-30B-A3B (`Qwen3OmniMoeForConditionalGeneration`,
 audio + text only, no vision tower). Every weight is a runtime input; compilation uses random
 placeholder weights of the real shapes from `Babelfish-30B-A3B/config.json`.
 
@@ -23,6 +23,7 @@ placeholder weights of the real shapes from `Babelfish-30B-A3B/config.json`.
 |---|---|---|
 | `prefill` | `babelfish_prefill4096.axmodel` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
 | `decode` | `babelfish_decode1.axmodel` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
+| `decode.batch` | `babelfish_batch_decode8.axmodel` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
 | `audio.enc` | `babelfish_audio_enc.axmodel` | `ggml/src/ggml-axera/models/qwen3_asr/qwen3_asr.cpp` |
 
 ## Build (Random Weights, No Real Checkpoint Required)

@@ -6,6 +6,7 @@ No real model weights are required: all shapes come from Babelfish-30B-A3B/confi
 Examples:
   python build_axmodels.py ./out --target audio --compile-only
   python build_axmodels.py ./out --target decode --compile-only
+  python build_axmodels.py ./out --target batch_decode --compile-only
   python build_axmodels.py ./out --target prefill --compile-only
   python build_axmodels.py ./out --target all --compile-only
 """
@@ -34,6 +35,7 @@ from babelfish_audio_kernel import (  # noqa: E402
 from babelfish_text_kernel import (  # noqa: E402
     TOPK as CHUNK_TOP,
     TOPK_CHUNKS as CHUNK_N,
+    create_babelfish_batch_decode_kernel,
     create_babelfish_kernel,
     enable_nonzero_padding,
     prefixed_group_arguments,
@@ -54,6 +56,7 @@ DEFAULT_CONTEXT_PAGES = 256
 HEADROOM_PAGES = 16
 HEAD_ROWS_PREFILL = 256
 HEAD_ROWS_DECODE = 1
+BATCH_DECODE_ROWS = 8
 GROUPS = 8
 GROUP_LAYERS = 6
 ROT = HD
@@ -244,10 +247,57 @@ def build_text(out: Path, rows: int, pages: int, compile_only: bool):
     print(f"[text/{tag}] DONE {time.time() - t0:.1f}s -> {dest} ({dest.stat().st_size} bytes)", flush=True)
 
 
+def build_batch_decode(out: Path, pages: int, compile_only: bool):
+    rng = torch.Generator().manual_seed(20261210)
+    lay, bank_weights = make_layouts(GROUPS, pages, rng)
+    weights = dict(head_weights(rng))
+    weights.update(bank_weights)
+    cos, sin = rope_tables(BATCH_DECODE_ROWS)
+    tag = "batch_decode8"
+    cache_dir = out / f"cache_{tag}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    kernel = create_babelfish_batch_decode_kernel(
+        sorted(weights.keys()),
+        wrapper_dir=cache_dir,
+        func_name=f"forward_babelfish_{tag}",
+        run_mode=ax.RunMode.CRUN,
+        enable_cache=True,
+        cache_path=cache_dir,
+        dump_path=out / f"artifacts_{tag}",
+    )
+    x = (torch.randn(BATCH_DECODE_ROWS, H, generator=rng) * 0.03).bfloat16()
+    request_count = torch.tensor([BATCH_DECODE_ROWS], dtype=torch.int32)
+    indptr = torch.arange(BATCH_DECODE_ROWS + 1, dtype=torch.int32)
+    indices = torch.zeros(pages, dtype=torch.int32)
+    valid_kv_len = torch.full((BATCH_DECODE_ROWS,), 16, dtype=torch.int32)
+    cache_location = torch.zeros((BATCH_DECODE_ROWS, 2), dtype=torch.int32)
+    output = torch.empty_like(x)
+    head_logits = torch.empty((BATCH_DECODE_ROWS, VOCAB), dtype=torch.float32)
+
+    t0 = time.time()
+    print(
+        f"[text/{tag}] compiling rows={BATCH_DECODE_ROWS} groups={GROUPS} pages={pages} vocab={VOCAB} ...",
+        flush=True,
+    )
+    args = (
+        x, request_count, indptr, indices, valid_kv_len,
+        cache_location, output, head_logits, cos, sin, lay,
+    )
+    if compile_only:
+        compiled = Path(kernel[4, 4].compile(*args, **weights))
+    else:
+        kernel[4, 4](*args, **weights)
+        cands = sorted(cache_dir.glob("*.compiled.axmodel"), key=lambda p: p.stat().st_mtime)
+        compiled = cands[-1]
+    dest = out / f"babelfish_{tag}.axmodel"
+    shutil.copyfile(compiled, dest)
+    print(f"[text/{tag}] DONE {time.time() - t0:.1f}s -> {dest} ({dest.stat().st_size} bytes)", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
-    ap.add_argument("--target", choices=("audio", "prefill", "decode", "all"), default="all")
+    ap.add_argument("--target", choices=("audio", "prefill", "decode", "batch_decode", "all"), default="all")
     ap.add_argument("--hf-dir", type=Path, default=DEFAULT_HF_DIR)
     ap.add_argument("--context-pages", type=int, default=DEFAULT_CONTEXT_PAGES,
                     help="context pages (256 cells/page); 256 -> 65536 context")
@@ -264,6 +314,8 @@ def main():
         build_text(a.out, 4096, pages, a.compile_only)
     if a.target in ("decode", "all"):
         build_text(a.out, 1, pages, a.compile_only)
+    if a.target in ("batch_decode", "all"):
+        build_batch_decode(a.out, pages, a.compile_only)
 
 
 if __name__ == "__main__":
