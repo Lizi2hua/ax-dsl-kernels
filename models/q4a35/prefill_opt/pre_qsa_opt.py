@@ -390,7 +390,8 @@ def qsa_select_blocks_collect(
         k_lim = ax.dsl.minimum(gw_s, my_windows - sw_base)
         k_idx = ax.dsl.zeros((1,), ax.int32)
         cand_s_buf, cand_id_buf = ax.dsl.range(
-            k_idx, zero, k_lim, one, collect_win, cand_s_buf, cand_id_buf, unroll_factor=1,
+            k_idx, zero, k_lim, one, collect_win, cand_s_buf, cand_id_buf,
+            unroll_factor=_env_int("OPT_COLLECT_UNROLL", 1),
         )
 
         if cand_ddr or no_transpose:
@@ -978,6 +979,206 @@ def qsa_select_blocks_pruned(
     return best_ids
 
 
+def qsa_paged_prefill_compacted_fast(
+    q,
+    qsa_cache,
+    layer_pages,
+    best_ids,
+    positions,
+    kv_length,
+    output,
+    active_pages,
+    *,
+    chunk_pages: int = 64,
+    tile_unroll: int = 2,
+):
+    """Compacted sparse prefill with early KV DMA (overlapped with mask build) + configurable tile unroll."""
+    rows, heads, dim = q.shape
+    kv_heads = qsa_cache.shape[3]
+    group = heads // kv_heads
+    assert group % 4 == 0
+    tile = 4
+    tiles_per_kv = group // tile
+    query_rows = rows * tile
+    budget = best_ids.shape[1]
+    chunk_blocks = chunk_pages * BLOCKS_PER_PAGE
+    tile_blocks = BLOCKS_PER_PAGE
+    slots = chunk_blocks * rows
+
+    zero = ax.dsl.zeros((1,), ax.int32)
+    one = ax.dsl.full((1,), ax.int32, 1)
+    four = ax.dsl.full((1,), ax.int32, 4)
+    bpp_s = ax.dsl.full((1,), ax.int32, BLOCKS_PER_PAGE)
+    two_bpp_s = ax.dsl.full((1,), ax.int32, 2 * BLOCKS_PER_PAGE)
+    chunk_p_s = ax.dsl.full((1,), ax.int32, chunk_pages)
+    chunk_b_s = ax.dsl.full((1,), ax.int32, chunk_blocks)
+    max_rel_b = ax.dsl.full((1,), ax.int32, chunk_blocks - 1)
+    tile_b_s = ax.dsl.full((1,), ax.int32, tile_blocks)
+    rows_s = ax.dsl.full((1,), ax.int32, rows)
+    slots_s = ax.dsl.full((1,), ax.int32, slots)
+    inv_bpp = ax.dsl.full((1,), ax.fp32, 1.0 / BLOCKS_PER_PAGE)
+    page_width = ax.dsl.full((1,), ax.int32, PAGE_SIZE)
+    reciprocal = ax.dsl.full((1,), ax.fp32, 0.25)
+    scale = ax.dsl.full((1,), ax.fp32, dim ** -0.5)
+    negative = ax.dsl.full((1,), ax.bf16, -1e30)
+    zero_bf16 = ax.dsl.zeros((1,), ax.bf16)
+    zero_u8 = ax.dsl.zeros((1,), ax.uint8)
+    ones_scatter = ax.dsl.full((rows * budget,), ax.uint8, 1)
+    nz_pad = ax.dsl.zeros((32,), ax.int32)
+
+    row_col = ax.dsl.from_numpy(np.arange(rows, dtype=np.int32).reshape(rows, 1))
+    tile_lanes = ax.dsl.from_numpy(np.arange(tile_blocks, dtype=np.int32))
+    token_lanes = ax.dsl.from_numpy(np.arange(PAGE_SIZE, dtype=np.int32).reshape(1, PAGE_SIZE))
+
+    visible = ax.dsl.minimum(positions.reshape(rows, 1) + one, kv_length)
+    complete = _block_count(visible, four)
+    valid_all = ax.dsl.mul(
+        ax.dsl.minimum(ax.dsl.maximum(complete - best_ids, zero), one, output_dtype=ax.uint8),
+        ax.dsl.minimum(ax.dsl.maximum(best_ids + one, zero), one, output_dtype=ax.uint8),
+        output_dtype=ax.uint8,
+    )
+
+    last_page = ax.dsl.maximum(active_pages - one, zero)
+    history_blocks = last_page * bpp_s
+    flat_kv_blks = qsa_cache.reshape(-1, COMPRESS * kv_heads * dim)
+
+    queries, workspaces, states = [], [], []
+    for head in range(0, heads, tile):
+        query = _stage(q[:, head : head + tile])
+        queries.append(ax.dsl.mul(query, scale, output_dtype=ax.bf16).reshape(query_rows, dim))
+        workspaces.append(ax.dsl.create_tensor((query_rows, PAGE_SIZE + 16), ax.bf16))
+        states.extend((
+            ax.dsl.full((query_rows, 1), ax.bf16, -1e15),
+            ax.dsl.zeros((1, query_rows), ax.fp32),
+            ax.dsl.zeros((1, query_rows, dim), ax.bf16),
+        ))
+
+    def chunk_body(chunk_start, *chunk_state):
+        b0 = chunk_start * bpp_s
+        b1 = ax.dsl.minimum(b0 + chunk_b_s, history_blocks)
+        in_lo = ax.dsl.minimum(ax.dsl.maximum(best_ids - b0 + one, zero), one, output_dtype=ax.uint8)
+        in_hi = ax.dsl.minimum(ax.dsl.maximum(b1 - best_ids, zero), one, output_dtype=ax.uint8)
+        in_chunk = ax.dsl.mul(ax.dsl.mul(valid_all, in_lo, output_dtype=ax.uint8), in_hi, output_dtype=ax.uint8)
+        rel_b = ax.dsl.minimum(ax.dsl.maximum(best_ids - b0, zero), max_rel_b)
+        flat_ids = ax.dsl.where(in_chunk, rel_b * rows_s + row_col, slots_s).reshape(-1)
+
+        bitmap = ax.dsl.create_tensor((slots + 16,), ax.uint8)
+        ax.dsl.expand(zero_u8, shape=(slots + 16,), r=bitmap)
+        ax.dsl.scatter(ones_scatter, flat_ids, dim=0, r=bitmap)
+        chunk_bm = bitmap[:slots].reshape(chunk_blocks, rows)
+
+        blk_counts = ax.dsl.sum(chunk_bm, dim=1, output_dtype=ax.int32)
+        active_rel, n_active_u = ax.dsl.nonzero(ax.dsl.concat(blk_counts, nz_pad, dim=0))
+        n_active = ax.dsl.cast(n_active_u.reshape(1), dtype=ax.int32)
+        max_act = ax.dsl.maximum(n_active - one, zero)
+
+        n_tiles = ax.dsl.floor(
+            ax.dsl.mul(
+                n_active + ax.dsl.full((1,), ax.int32, tile_blocks - 1),
+                inv_bpp,
+                output_dtype=ax.fp32,
+            )
+        )
+
+        def tile_body(t_it, *st):
+            t_pos0 = t_it * tile_b_s
+            t_pos = t_pos0 + tile_lanes
+            t_valid = ax.dsl.minimum(ax.dsl.maximum(n_active - t_pos, zero), one, output_dtype=ax.uint8)
+            safe_t = ax.dsl.minimum(t_pos, max_act)
+            rel_blks = ax.dsl.index_select(active_rel, safe_t, dim=0)
+
+            # Issue KV DDR gathers FIRST so DMA overlaps with mask/bias construction!
+            abs_blks = b0 + rel_blks
+            lp = ax.dsl.floor(ax.dsl.mul(abs_blks, inv_bpp, output_dtype=ax.fp32))
+            bo = abs_blks - lp * bpp_s
+            ps = ax.dsl.index_select(layer_pages, lp, dim=0)
+            k_idx = ps * two_bpp_s + bo
+            v_idx = k_idx + bpp_s
+            k_both = ax.dsl.index_select(flat_kv_blks, k_idx, dim=0).reshape(PAGE_SIZE, kv_heads, dim)
+            v_both = ax.dsl.index_select(flat_kv_blks, v_idx, dim=0).reshape(PAGE_SIZE, kv_heads, dim)
+
+            m_bq = ax.dsl.index_select(chunk_bm, rel_blks, dim=0)
+            m_bq = ax.dsl.mul(m_bq, t_valid.reshape(tile_blocks, 1), output_dtype=ax.uint8)
+            m_qb = ax.dsl.transpose(m_bq, perm=(1, 0))
+            keep = ax.dsl.expand(m_qb.reshape(rows, tile_blocks, 1), shape=(rows, tile_blocks, COMPRESS)).reshape(rows, PAGE_SIZE)
+            bias = ax.dsl.where(keep, zero_bf16, negative)
+            bias = ax.dsl.expand(bias.reshape(rows, 1, PAGE_SIZE), shape=(rows, tile, PAGE_SIZE)).reshape(query_rows, PAGE_SIZE)
+
+            k_t = ax.dsl.transpose(k_both, perm=(1, 0, 2))
+            v_t = ax.dsl.transpose(v_both, perm=(1, 0, 2))
+            for kv_head in range(kv_heads):
+                k_page = k_t[kv_head : kv_head + 1].reshape(PAGE_SIZE, dim)
+                v_page = v_t[kv_head : kv_head + 1].reshape(PAGE_SIZE, dim)
+                for tile_id in range(kv_head * tiles_per_kv, (kv_head + 1) * tiles_per_kv):
+                    maximum, normalizer, accumulator = st[3 * tile_id : 3 * tile_id + 3]
+                    paged_attn_update(
+                        queries[tile_id], (k_page,), (v_page,),
+                        maximum, normalizer, accumulator, workspaces[tile_id],
+                        tail_mask=bias,
+                    )
+            return st
+
+        t_idx = ax.dsl.zeros((1,), ax.int32)
+        return ax.dsl.range(
+            t_idx, zero, n_tiles, one, tile_body, *chunk_state, unroll_factor=tile_unroll
+        )
+
+    c_idx = ax.dsl.zeros((1,), ax.int32)
+    states = ax.dsl.range(c_idx, zero, last_page, chunk_p_s, chunk_body, *states, unroll_factor=1)
+
+    lb0 = last_page * bpp_s
+    in_last = ax.dsl.mul(
+        valid_all,
+        ax.dsl.minimum(ax.dsl.maximum(best_ids - lb0 + one, zero), one, output_dtype=ax.uint8),
+        output_dtype=ax.uint8,
+    )
+    l_rel = ax.dsl.minimum(ax.dsl.maximum(best_ids - lb0, zero), ax.dsl.full((1,), ax.int32, BLOCKS_PER_PAGE - 1))
+    last_slots = rows * BLOCKS_PER_PAGE
+    flat_last = ax.dsl.where(in_last, row_col * bpp_s + l_rel, ax.dsl.full((1,), ax.int32, last_slots)).reshape(-1)
+    lbm = ax.dsl.create_tensor((last_slots + 16,), ax.uint8)
+    ax.dsl.expand(zero_u8, shape=(last_slots + 16,), r=lbm)
+    ax.dsl.scatter(ones_scatter, flat_last, dim=0, r=lbm)
+    last_block_mask = lbm[:last_slots].reshape(rows, BLOCKS_PER_PAGE, 1)
+    last_token_mask = ax.dsl.expand(last_block_mask, shape=(rows, BLOCKS_PER_PAGE, COMPRESS)).reshape(rows, PAGE_SIZE)
+
+    rel_visible = visible - last_page * page_width
+    tail_begin = ax.dsl.floor(ax.dsl.mul(rel_visible, reciprocal, output_dtype=ax.fp32)) * four
+    current_tail = ax.dsl.minimum(
+        ax.dsl.minimum(
+            ax.dsl.maximum(rel_visible - token_lanes, zero),
+            ax.dsl.maximum(token_lanes - tail_begin + one, zero),
+        ),
+        one,
+        output_dtype=ax.uint8,
+    )
+    last_keep = ax.dsl.maximum(last_token_mask, current_tail, output_dtype=ax.uint8)
+    last_bias = ax.dsl.where(last_keep, zero_bf16, negative)
+    last_bias = ax.dsl.expand(last_bias.reshape(rows, 1, PAGE_SIZE), shape=(rows, tile, PAGE_SIZE)).reshape(query_rows, PAGE_SIZE)
+
+    last_phys = ax.dsl.index_select(layer_pages, last_page, dim=0)
+    for kv_head in range(kv_heads):
+        kv = ax.dsl.index_select(qsa_cache[:, :, :, kv_head : kv_head + 1, :], last_phys, dim=0).reshape(2, PAGE_SIZE, dim)
+        k_page = kv[0:1].reshape(PAGE_SIZE, dim)
+        v_page = kv[1:2].reshape(PAGE_SIZE, dim)
+        for tile_id in range(kv_head * tiles_per_kv, (kv_head + 1) * tiles_per_kv):
+            maximum, normalizer, accumulator = states[3 * tile_id : 3 * tile_id + 3]
+            paged_attn_update(
+                queries[tile_id], (k_page,), (v_page,),
+                maximum, normalizer, accumulator, workspaces[tile_id],
+                active_mask=last_bias,
+            )
+
+    for head in range(0, heads, tile):
+        tile_id = head // tile
+        _, normalizer, accumulator = states[3 * tile_id : 3 * tile_id + 3]
+        result = ax.dsl.div(accumulator, normalizer.reshape(1, query_rows, 1), output_dtype=ax.bf16)
+        dst = output[:, head : head + tile]
+        if dst.memory_type == ax.MemoryType.DDR:
+            ax.dsl.store(result.reshape(rows, tile, dim), r=dst)
+        else:
+            ax.dsl.move(result.reshape(rows, tile, dim), r=dst)
+
+
 def qsa_paged_prefill_compacted_subgrouped(
     q,
     qsa_cache,
@@ -994,24 +1195,18 @@ def qsa_paged_prefill_compacted_subgrouped(
     """Compacted sparse prefill supporting smaller query union subgroups (sub_rows in {16, 32, 64})."""
     rows = q.shape[0]
     assert rows % sub_rows == 0
+    compact_fast = _env_int("OPT_COMPACT_FAST", 0)
+    compact_unroll = _env_int("OPT_COMPACT_UNROLL", 1)
+    fn = qsa_paged_prefill_compacted_fast if (compact_fast or compact_unroll > 1) else qsa_paged_prefill_compacted
+    kw = {"chunk_pages": chunk_pages, "tile_unroll": compact_unroll} if fn is qsa_paged_prefill_compacted_fast else {"chunk_pages": chunk_pages}
     if sub_rows == rows:
-        qsa_paged_prefill_compacted(
-            q, qsa_cache, layer_pages, best_ids, positions, kv_length, output, active_pages,
-            chunk_pages=chunk_pages,
-        )
+        fn(q, qsa_cache, layer_pages, best_ids, positions, kv_length, output, active_pages, **kw)
         return
     for s0 in range(0, rows, sub_rows):
         s1 = s0 + sub_rows
-        qsa_paged_prefill_compacted(
-            q[s0:s1],
-            qsa_cache,
-            layer_pages,
-            best_ids[s0:s1],
-            positions[s0:s1],
-            kv_length,
-            output[s0:s1],
-            active_pages,
-            chunk_pages=chunk_pages,
+        fn(
+            q[s0:s1], qsa_cache, layer_pages, best_ids[s0:s1], positions[s0:s1],
+            kv_length, output[s0:s1], active_pages, **kw,
         )
 
 
@@ -1263,6 +1458,10 @@ def pre_qsa_opt_value(
     sub_rows = _env_int("OPT_SUB_ROWS", 64)
     head_par = _env_int("OPT_HEAD_PAR", 0)
     hc_opt = _env_int("OPT_HC_FUSED", 1)
+    hc_private = _env_int("OPT_HC_PRIVATE", 0)
+    wo_shard = _env_int("OPT_WO_SHARD", 0)
+    attn_ocm_flag = _env_int("OPT_ATTN_OCM", 0)
+    short_bf16 = _env_int("OPT_SHORT_BF16", 0)
     skip_sparse = _env_int("OPT_SKIP_SPARSE", 0)
     idx_bf16 = _env_int("OPT_IDX_BF16", 1)
     idx_dot_fp32 = _env_int("OPT_IDX_DOT_FP32", 0)
@@ -1286,8 +1485,31 @@ def pre_qsa_opt_value(
     start, stop = _row_shard(rows)
     per_core = stop - start  # 64
 
-    # 1) Fast sharded HC attn read (returns mixed_shared [256, 2048] SHARED_OCM directly!)
-    if hc_opt:
+    # 1) Fast HC attn read
+    if hc_private:
+        import v8g_kernels as _v8g
+        from sgl_kernel_axera.models.qwen38_fn.ops import is_mxfp8_scale
+        _v8g.HC_UP_OC_TILE = _env_int("OPT_HC_UP_OC", 1024)
+        down_s2 = None if is_mxfp8_scale(hc_attn[4]) else hc_attn[5]
+        up_s2 = None if is_mxfp8_scale(hc_attn[6]) else hc_attn[7]
+        mixed_loc, inj_loc = _v8g.hc_read_fast(
+            res_in[start:stop],
+            hc_attn[0], hc_attn[1], hc_attn[2], hc_attn[3],
+            banks=banks,
+            w_down_scale=hc_attn[4], w_down_scale2=down_s2,
+            w_up_scale=hc_attn[6], w_up_scale2=up_s2,
+        )
+        ax.dsl.store(mixed_loc, r=mixed_attn[start:stop])
+        ax.dsl.store(inj_loc, r=injection_attn[start:stop])
+        mixed_shared = ax.dsl.create_tensor((rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_qsa_priv_mixed_sh")
+        ax.dsl.move(mixed_loc, r=mixed_shared[start:stop])
+        axd.pub(mixed_shared)
+        axd.pub(injection_attn)
+        mixed_shared = axd.sub(mixed_shared)
+        axd.sub(injection_attn)
+        x = ax.dsl.create_tensor((rows, HIDDEN), ax.bf16)
+        ax.dsl.move(mixed_shared, r=x)
+    elif hc_opt:
         mixed_shared = hc_read_sharded_fast(
             res_in, hc_attn, banks, mixed_attn, injection_attn, start, stop, tag="qsa_attn",
         )
@@ -1590,7 +1812,10 @@ def pre_qsa_opt_value(
     else:
         local_q = q_scratch[start:stop]
         local_pos = pos_s[start:stop]
-        local_attn = ax.dsl.create_tensor((per_core, Q_HEADS, HEAD_DIM), ax.bf16, ax.MemoryType.DDR, name="opt_pre_qsa_attn_loc")
+        if attn_ocm_flag:
+            local_attn = ax.dsl.create_tensor((per_core, Q_HEADS, HEAD_DIM), ax.bf16, name="opt_pre_qsa_attn_loc_ocm")
+        else:
+            local_attn = ax.dsl.create_tensor((per_core, Q_HEADS, HEAD_DIM), ax.bf16, ax.MemoryType.DDR, name="opt_pre_qsa_attn_loc")
 
         if par_idx:
             def rs_causal(q_in, cache_in, lp_in, pos_in, kvl_in, ap_in, bi_in, out_in):
@@ -1627,7 +1852,7 @@ def pre_qsa_opt_value(
                         b = qsa_select_blocks_fast(
                             iq_s, idx_s, lp_s, pos_s2, kvl_s2,
                             block_topk=BLOCK_TOPK, window_pages=32, query_tile=qtile,
-                            use_bf16=False, dot_fp32=bool(idx_dot_fp32), return_scores=False,
+                            use_bf16=bool(short_bf16), dot_fp32=bool(idx_dot_fp32), return_scores=False,
                         )
                         ax.dsl.move(b, r=b_out)
                         return (b_out,)
@@ -1687,27 +1912,74 @@ def pre_qsa_opt_value(
             )
 
         local_gate = ax.dsl.sigmoid(ax.dsl.load(gate_scratch[start:stop]), output_dtype=ax.bf16)
-        attn_ocm = ax.dsl.load(local_attn)
+        attn_ocm = local_attn if attn_ocm_flag else ax.dsl.load(local_attn)
         gated = ax.dsl.mul(
             attn_ocm.reshape(per_core, Q_HEADS * HEAD_DIM),
             local_gate.reshape(per_core, Q_HEADS * HEAD_DIM),
             output_dtype=ax.bf16,
         )
-        branch_local = bank_linear(
-            gated, qsa_w["w_o"], "q38fn_qsa_o", banks=banks,
-            ic_tile=512, oc_tile=512,
-            weight_scale=qsa_w.get("w_o_scale"),
-            weight_scale2=qsa_w.get("w_o_scale2"),
-        )
-        # Put into SHARED_OCM [256, 2048] if needed, or pass slice to hc_write_norm
-        branch_shared = ax.dsl.create_tensor(
-            (rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_pre_qsa_branch_rs",
-        )
-        ax.dsl.move(branch_local, r=branch_shared[start:stop])
-        branch_for_hc = branch_shared
+        if wo_shard:
+            # 4-core OC-sharded W_o: 4x less w_o DDR (33.6 MB -> 8.4 MB/call)!
+            oc_per_c = HIDDEN // 4  # 512
+            oc_sl = slice(core * oc_per_c, (core + 1) * oc_per_c)
+            wo_slice = qsa_w["w_o"][oc_sl, :]
+            wos_slice = None if qsa_w.get("w_o_scale") is None else qsa_w["w_o_scale"][oc_sl, :]
+            branch_shared = ax.dsl.create_tensor(
+                (rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_pre_qsa_branch_wos",
+            )
+            # 2 x 128-row tiles keep gated_t_sh at 1.0 MiB SHOCM
+            for t_half in range(2):
+                r_loc_sl = slice(t_half * (per_core // 2), (t_half + 1) * (per_core // 2))
+                r_sh_sl = slice(core * (per_core // 2), (core + 1) * (per_core // 2))
+                g_sh = ax.dsl.create_tensor((rows // 2, Q_HEADS * HEAD_DIM), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"opt_qsa_gsh_{t_half}")
+                ax.dsl.move(gated[r_loc_sl, :], r=g_sh[r_sh_sl, :])
+                axd.pub(g_sh)
+                g_sh = axd.sub(g_sh)
+                g_loc = ax.dsl.create_tensor((rows // 2, Q_HEADS * HEAD_DIM), ax.bf16)
+                ax.dsl.move(g_sh, r=g_loc)
+                bo_t = bank_linear(
+                    g_loc, wo_slice, f"q38fn_qsa_o_sh{t_half}", banks=banks,
+                    ic_tile=1024, oc_tile=512,
+                    weight_scale=wos_slice,
+                    weight_scale2=qsa_w.get("w_o_scale2"),
+                )
+                # Map interleaved core halves back to exact global rows: core c wrote rows [c*64 + t_half*32 : c*64 + (t_half+1)*32]
+                for c_src in range(4):
+                    src_sl = slice(c_src * (per_core // 2), (c_src + 1) * (per_core // 2))
+                    dst_r0 = c_src * per_core + t_half * (per_core // 2)
+                    ax.dsl.move(bo_t[src_sl, :], r=branch_shared[dst_r0 : dst_r0 + (per_core // 2), oc_sl])
+            axd.pub(branch_shared)
+            branch_shared = axd.sub(branch_shared)
+            branch_for_hc = branch_shared
+        else:
+            branch_local = bank_linear(
+                gated, qsa_w["w_o"], "q38fn_qsa_o", banks=banks,
+                ic_tile=512, oc_tile=512,
+                weight_scale=qsa_w.get("w_o_scale"),
+                weight_scale2=qsa_w.get("w_o_scale2"),
+            )
+            # Put into SHARED_OCM [256, 2048] if needed, or pass slice to hc_write_norm
+            branch_shared = ax.dsl.create_tensor(
+                (rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_pre_qsa_branch_rs",
+            )
+            ax.dsl.move(branch_local, r=branch_shared[start:stop])
+            branch_for_hc = branch_shared
 
-    # 7) Fused HC attn write + FFN HC read (zero res_mid DDR reload + 1x w_up load!)
-    if hc_opt:
+    # 7) Fused HC attn write + FFN HC read (zero res_mid DDR reload!)
+    if hc_private:
+        normed_local = ax.dsl.create_tensor((per_core, BRANCHES, HIDDEN), ax.bf16, name="opt_pre_qsa_ffn_norm_priv")
+        hc_write_norm(
+            res_in, branch_for_hc, injection_attn, hc_ffn[0], banks, res_mid,
+            normed_local, None, start, stop, tile=_env_int("Q38_R43_HC_TILE", 32), write_all=False,
+        )
+        hc_read_from_normed_private(
+            normed_local, hc_ffn, banks, mixed_ffn, injection_ffn, start, stop, tag="qsa_ffn",
+        )
+        axd.pub(mixed_ffn)
+        axd.pub(injection_ffn)
+        axd.sub(mixed_ffn)
+        axd.sub(injection_ffn)
+    elif hc_opt:
         normed_local = ax.dsl.create_tensor((per_core, BRANCHES, HIDDEN), ax.bf16, name="opt_pre_qsa_ffn_norm_loc")
         normed_all = ax.dsl.create_tensor((rows, BRANCHES, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_pre_qsa_ffn_norm_all")
         hc_write_norm(

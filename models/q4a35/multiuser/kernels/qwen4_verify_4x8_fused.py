@@ -14,16 +14,20 @@ Single NPU launch verifies up to 4 concurrent users x 8 speculative tokens = 32 
 from __future__ import annotations
 
 import math
+import os
 import numpy as np
 import axnn.dsl as ax
 from qwen4_verify_4x8_ops import (
     CORES,
     HIDDEN,
+    MOE_EXPERTS,
+    MOE_SH_INTER,
     ROWS_4X8,
     S_MAX,
     T,
     gdn_4x8_layer,
     hc_read_bp,
+    hc_read_bp_prefetch,
     hc_write_bp,
     ld_dyn0,
     moe_4x8_layer,
@@ -55,9 +59,36 @@ def _run_gdn_moe_4x8(
     core, tag,
     tap_fc_w=None, tap_blk=None, ctx_acc_c=None,
 ):
-    mixed_a, w_inj_a = hc_read_bp(
+    use_pf = os.environ.get("AXDSL_V4X8_PREFETCH", "1") != "0"
+    v_sl = slice(core * 1024, (core + 1) * 1024)
+    e_per_core = MOE_EXPERTS // CORES
+    e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
+    sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
+
+    def _pf_gdn():
+        return (
+            ld_dyn0(gdn_w_v[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_v_s[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_v_s2, gi),
+            ld_dyn0(gdn_w_z[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_z_s[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_z_s2, gi),
+        )
+
+    def _pf_moe():
+        return (
+            ld_dyn0(moe_route[:, e_sl, :], li),
+            ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+        )
+
+    # Guard against live-prefetch OCM spill across if_op(_do_tap) (which loads 2.0 MB fc_bank)
+    do_gdn_pf = use_pf and (tap_fc_w is None)
+    mixed_a, w_inj_a, pf_g = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
-        li, core, f"{tag}_ha", rows=ROWS_4X8,
+        li, core, f"{tag}_ha", rows=ROWS_4X8, prefetch_fn=_pf_gdn if do_gdn_pf else None,
     )
     if tap_fc_w is not None and tap_blk is not None and ctx_acc_c is not None:
         tap_active = ax.dsl.clip(ax.dsl.sub(tap_blk, ax.dsl.full((1,), ax.int32, 4), output_dtype=ax.int32), min=0, max=1)
@@ -90,13 +121,13 @@ def _run_gdn_moe_4x8(
         gdn_w_q_conv, gdn_w_k_conv, gdn_w_v_conv,
         gdn_a_log, gdn_dt_bias, gdn_o_norm,
         gdn_w_o, gdn_w_o_s, gdn_w_o_s2,
-        core, f"{tag}_gdn",
+        core, f"{tag}_gdn", prefetched=pf_g,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
-    mixed_f, w_inj_f = hc_read_bp(
+    mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
-        li, core, f"{tag}_hf", rows=ROWS_4X8,
+        li, core, f"{tag}_hf", rows=ROWS_4X8, prefetch_fn=_pf_moe if use_pf else None,
     )
     ffn_out = moe_4x8_layer(
         mixed_f, li, row_active_i,
@@ -105,7 +136,7 @@ def _run_gdn_moe_4x8(
         moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
-        core, f"{tag}_moe",
+        core, f"{tag}_moe", prefetched=pf_m,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f), ctx_acc_c
 
@@ -127,9 +158,27 @@ def _run_qsa_moe_4x8(
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
 ):
-    mixed_a, w_inj_a = hc_read_bp(
+    use_pf = os.environ.get("AXDSL_V4X8_PREFETCH", "1") != "0"
+    sl0 = slice(core * 2048, core * 2048 + 1024)
+    e_per_core = MOE_EXPERTS // CORES
+    e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
+    sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
+
+    def _pf_qsa():
+        return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi))
+
+    def _pf_moe():
+        return (
+            ld_dyn0(moe_route[:, e_sl, :], li),
+            ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+        )
+
+    mixed_a, w_inj_a, pf_q = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
-        li, core, f"{tag}_ha", rows=ROWS_4X8,
+        li, core, f"{tag}_ha", rows=ROWS_4X8, prefetch_fn=_pf_qsa if use_pf else None,
     )
     attn_out = qsa_4x8_layer(
         mixed_a, qi, active_slots, positions, kv_lengths, verify_rows, cache_locations, pages_ocm,
@@ -138,13 +187,13 @@ def _run_qsa_moe_4x8(
         qsa_w_q, qsa_w_q_s, qsa_w_k, qsa_w_k_s, qsa_w_v, qsa_w_v_s, qsa_w_o, qsa_w_o_s,
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
-        core, f"{tag}_qsa",
+        core, f"{tag}_qsa", prefetched=pf_q,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
-    mixed_f, w_inj_f = hc_read_bp(
+    mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
-        li, core, f"{tag}_hf", rows=ROWS_4X8,
+        li, core, f"{tag}_hf", rows=ROWS_4X8, prefetch_fn=_pf_moe if use_pf else None,
     )
     ffn_out = moe_4x8_layer(
         mixed_f, li, row_active_i,
@@ -153,7 +202,7 @@ def _run_qsa_moe_4x8(
         moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
-        core, f"{tag}_moe",
+        core, f"{tag}_moe", prefetched=pf_m,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 

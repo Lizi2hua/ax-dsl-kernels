@@ -15,8 +15,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-sys.path.insert(0, "/data/qtang/qwen4-work/dflash2/kernels")
-sys.path.insert(0, "/data/qtang/qwen4-work/dflash2/tools")
+_DF2_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_DF2_ROOT / "kernels"))
+sys.path.insert(0, str(_DF2_ROOT / "tools"))
 from qwen4_verify8_fused import qwen4_verify8_fused
 from qwen4_verify8_ops import HIDDEN, T
 

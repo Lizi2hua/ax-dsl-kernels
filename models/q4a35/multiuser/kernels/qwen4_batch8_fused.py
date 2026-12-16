@@ -15,14 +15,19 @@ Single NPU launch decodes up to 8 independent concurrent user slots x 1 token ea
 """
 from __future__ import annotations
 
+import os
 import axnn.dsl as ax
 from qwen4_batch8_ops import (
     B_MAX,
     CORES,
     HIDDEN,
+    MOE_EXPERTS,
+    MOE_SH_INTER,
     gdn_batch8_layer,
     hc_read_bp,
+    hc_read_bp_prefetch,
     hc_write_bp,
+    ld_dyn0,
     moe_batch8_layer,
     ple_batch8_bp,
     qsa_batch8_layer,
@@ -50,9 +55,34 @@ def _run_gdn_moe_b8(
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
 ):
-    mixed_a, w_inj_a = hc_read_bp(
+    use_pf = os.environ.get("AXDSL_B8_PREFETCH", "1") != "0"
+    v_sl = slice(core * 1024, (core + 1) * 1024)
+    e_per_core = MOE_EXPERTS // CORES
+    e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
+    sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
+
+    def _pf_gdn():
+        return (
+            ld_dyn0(gdn_w_v[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_v_s[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_v_s2, gi),
+            ld_dyn0(gdn_w_z[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_z_s[:, v_sl, :], gi),
+            ld_dyn0(gdn_w_z_s2, gi),
+        )
+
+    def _pf_moe():
+        return (
+            ld_dyn0(moe_route[:, e_sl, :], li),
+            ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+        )
+
+    mixed_a, w_inj_a, pf_g = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
-        li, core, f"{tag}_ha", rows=B_MAX,
+        li, core, f"{tag}_ha", rows=B_MAX, prefetch_fn=_pf_gdn if use_pf else None,
     )
     attn_out = gdn_batch8_layer(
         mixed_a, gi, active_slots, slot_ids, state_active_f,
@@ -65,13 +95,13 @@ def _run_gdn_moe_b8(
         gdn_w_q_conv, gdn_w_k_conv, gdn_w_v_conv,
         gdn_a_log, gdn_dt_bias, gdn_o_norm,
         gdn_w_o, gdn_w_o_s, gdn_w_o_s2,
-        core, f"{tag}_gdn",
+        core, f"{tag}_gdn", prefetched=pf_g,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
-    mixed_f, w_inj_f = hc_read_bp(
+    mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
-        li, core, f"{tag}_hf", rows=B_MAX,
+        li, core, f"{tag}_hf", rows=B_MAX, prefetch_fn=_pf_moe if use_pf else None,
     )
     ffn_out = moe_batch8_layer(
         mixed_f, li, active_slots,
@@ -80,7 +110,7 @@ def _run_gdn_moe_b8(
         moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
-        core, f"{tag}_moe", rows=B_MAX,
+        core, f"{tag}_moe", rows=B_MAX, prefetched=pf_m,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
@@ -102,9 +132,27 @@ def _run_qsa_moe_b8(
     moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
     core, tag,
 ):
-    mixed_a, w_inj_a = hc_read_bp(
+    use_pf = os.environ.get("AXDSL_B8_PREFETCH", "1") != "0"
+    sl0 = slice(core * 2048, core * 2048 + 1024)
+    e_per_core = MOE_EXPERTS // CORES
+    e_sl = slice(core * e_per_core, (core + 1) * e_per_core)
+    sh_sl = slice(core * (MOE_SH_INTER // CORES), (core + 1) * (MOE_SH_INTER // CORES))
+
+    def _pf_qsa():
+        return (ld_dyn0(qsa_w_q[:, sl0, :], qi), ld_dyn0(qsa_w_q_s[:, sl0, :], qi))
+
+    def _pf_moe():
+        return (
+            ld_dyn0(moe_route[:, e_sl, :], li),
+            ld_dyn0(moe_sh_gp[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_gp_s[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up[:, sh_sl, :], li),
+            ld_dyn0(moe_sh_up_s[:, sh_sl, :], li),
+        )
+
+    mixed_a, w_inj_a, pf_q = hc_read_bp_prefetch(
         x_c, hc_attn_norm, hc_attn_down, hc_attn_down_s, hc_attn_up, hc_attn_up_s, hc_attn_inject,
-        li, core, f"{tag}_ha", rows=B_MAX,
+        li, core, f"{tag}_ha", rows=B_MAX, prefetch_fn=_pf_qsa if use_pf else None,
     )
     attn_out = qsa_batch8_layer(
         mixed_a, qi, active_slots,
@@ -114,13 +162,13 @@ def _run_qsa_moe_b8(
         qsa_w_q, qsa_w_q_s, qsa_w_k, qsa_w_k_s, qsa_w_v, qsa_w_v_s, qsa_w_o, qsa_w_o_s,
         qsa_w_index_qk, qsa_w_index_qk_s,
         qsa_q_norm, qsa_k_norm, qsa_index_q_norm, qsa_index_k_norm,
-        core, f"{tag}_qsa",
+        core, f"{tag}_qsa", prefetched=pf_q,
     )
     x_c = hc_write_bp(x_c, attn_out, w_inj_a)
 
-    mixed_f, w_inj_f = hc_read_bp(
+    mixed_f, w_inj_f, pf_m = hc_read_bp_prefetch(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
-        li, core, f"{tag}_hf", rows=B_MAX,
+        li, core, f"{tag}_hf", rows=B_MAX, prefetch_fn=_pf_moe if use_pf else None,
     )
     ffn_out = moe_batch8_layer(
         mixed_f, li, active_slots,
@@ -129,7 +177,7 @@ def _run_qsa_moe_b8(
         moe_sh_gp, moe_sh_gp_s, moe_sh_up, moe_sh_up_s, moe_sh_dn, moe_sh_dn_s,
         moe_exp_gu, moe_exp_gu_s, moe_exp_gu_s2,
         moe_exp_dn, moe_exp_dn_s, moe_exp_dn_s2,
-        core, f"{tag}_moe", rows=B_MAX,
+        core, f"{tag}_moe", rows=B_MAX, prefetched=pf_m,
     )
     return hc_write_bp(x_c, ffn_out, w_inj_f)
 
