@@ -308,7 +308,7 @@ int main(int argc, char ** argv) {
 
     std::map<std::string, CmmBuf> file_cmm;
     std::map<std::string, BankView> banks;
-    const bool need_q4 = (mode == "all" || mode == "batch8" || mode == "verify4x8");
+    const bool need_q4 = (mode == "all" || mode == "batch8" || mode == "verify4x8" || mode == "verify8x4");
     if (need_q4) {
         for (auto & fi : q4j["files"]) {
             std::string fname = fi["file"];
@@ -471,7 +471,21 @@ int main(int argc, char ** argv) {
                 for (int k = 0; k < 16; ++k) if (id4[r * 16 + k] == id1[r * 16 + k]) top16_eq++;
             }
             // Check scattered KV bit-for-bit on valid slots!
-            double kv_cos = cosine_bf16((uint16_t *) ((uint8_t *) kv_k_pool.vir + sids[s] * SZ_DKV), (uint16_t *) kv_k_ref.vir, SZ_DKV / 2);
+            // Compare valid ring slots [0..2047] across all 5*2 planes (skipping dummy sink slots 2048..2051!)
+            double kv_dot = 0, kv_na = 0, kv_nb = 0;
+            const uint16_t * pk8 = (const uint16_t *) ((uint8_t *) kv_k_pool.vir + sids[s] * SZ_DKV);
+            const uint16_t * pk1 = (const uint16_t *) kv_k_ref.vir;
+            for (int pl = 0; pl < 10; ++pl) {
+                for (int r = 0; r < 2048; ++r) {
+                    const uint16_t * a = pk8 + ((size_t) pl * 2052 + r) * 128;
+                    const uint16_t * b = pk1 + ((size_t) pl * 2052 + r) * 128;
+                    for (int d = 0; d < 128; ++d) {
+                        double xa = bf16_to_fp32(a[d]), xb = bf16_to_fp32(b[d]);
+                        kv_dot += xa * xb; kv_na += xa * xa; kv_nb += xb * xb;
+                    }
+                }
+            }
+            double kv_cos = kv_dot / (std::sqrt(kv_na * kv_nb) + 1e-12);
             bool ok = (h7_cos >= 0.9998 && sh_cos >= 0.9998 && kv_cos >= 0.99999 && top1_eq == 7);
             if (!ok) all_pass = false;
             printf("  slot[%d](sid=%d,kvt=%d): h7_cos=%.6f(ma=%.4f) sel_cos=%.6f kv_cos=%.6f top1=%d/7 top16=%d/112 %s\n",
@@ -486,6 +500,176 @@ int main(int argc, char ** argv) {
             for (int it = 0; it < 10; ++it) sum += k_d4.run_ms();
             printf("  LATENCY draft_4x8 S=%d: %.2f ms (%.2f ms/slot) [vs 4x single-slot %.2f ms]\n",
                    S, sum / 10.0, sum / 10.0 / S, ms1_sum);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // TEST 1B: qwen4_dflash2_draft_8x4 vs qwen4_dflash2_draft_fused (rows 0..3!)
+    // -------------------------------------------------------------------------
+    if (mode == "draft8x4") {
+        printf("\n=== TEST 1B: qwen4_dflash2_draft_8x4 vs single-slot draft_fused (rows 0..2) ===\n");
+        LoadedKernel k_d1, k_d8;
+        k_d1.load(q4_dir + "/qwen4_dflash2_draft_fused_v248320.axmodel");
+        k_d8.load(mu_dir + "/qwen4_dflash2_draft_8x4_v248320.axmodel");
+
+        constexpr uint64_t SZ_DKV = 5ULL * 2 * 2052 * 128 * 2;
+        CmmBuf kv_k_pool, kv_v_pool, kv_k_ref, kv_v_ref;
+        kv_k_pool.alloc(8 * SZ_DKV, "df2_kv_k_pool");
+        kv_v_pool.alloc(8 * SZ_DKV, "df2_kv_v_pool");
+        kv_k_ref.alloc(SZ_DKV, "df2_kv_k_ref");
+        kv_v_ref.alloc(SZ_DKV, "df2_kv_v_ref");
+
+        const int sids[8]    = {0, 1, 2, 3, 4, 5, 6, 7};
+        const int ktiles[8]  = {0, 1, 2, 3, 4, 5, 1, 2};
+        const int anchors[8] = {8, 300, 560, 820, 1100, 1380, 290, 610};
+
+        for (int s = 0; s < 8; ++s) {
+            fill_det_bf16((uint16_t *) ((uint8_t *) kv_k_pool.vir + sids[s] * SZ_DKV), SZ_DKV / 2, 1000 + s * 17, 0.08f);
+            fill_det_bf16((uint16_t *) ((uint8_t *) kv_v_pool.vir + sids[s] * SZ_DKV), SZ_DKV / 2, 2000 + s * 19, 0.08f);
+        }
+        kv_k_pool.flush(0, kv_k_pool.size);
+        kv_v_pool.flush(0, kv_v_pool.size);
+
+        CmmBuf b_as, b_sids, b_noise, b_ctx, b_cslots, b_cpos, b_ccos, b_csin, b_ncos, b_nsin, b_kvpos, b_npos, b_kvt;
+        CmmBuf b_t16v, b_t16i, b_selh, b_h3;
+        b_as.alloc(4, "as"); b_sids.alloc(8 * 4, "sids");
+        b_noise.alloc(8 * 4 * 2048 * 2, "noise"); b_ctx.alloc(8 * 4 * 2048 * 2, "ctx");
+        b_cslots.alloc(8 * 4 * 4, "cslots"); b_cpos.alloc(8 * 4 * 4, "cpos");
+        b_ccos.alloc(8 * 4 * 128 * 2, "ccos"); b_csin.alloc(8 * 4 * 128 * 2, "csin");
+        b_ncos.alloc(8 * 4 * 128 * 2, "ncos"); b_nsin.alloc(8 * 4 * 128 * 2, "nsin");
+        b_kvpos.alloc(8 * 2048 * 4, "kvpos"); b_npos.alloc(8 * 4 * 4, "npos"); b_kvt.alloc(8 * 4, "kvt");
+        b_t16v.alloc(8 * 3 * 16 * 4, "t16v"); b_t16i.alloc(8 * 3 * 16 * 4, "t16i");
+        b_selh.alloc(8 * 3 * 256 * 4, "selh"); b_h3.alloc(8 * 3 * 2048 * 2, "h3");
+
+        *(int32_t *) b_as.vir = 8;
+        for (int s = 0; s < 8; ++s) {
+            ((int32_t *) b_sids.vir)[s] = sids[s];
+            ((int32_t *) b_kvt.vir)[s]  = ktiles[s];
+            fill_det_bf16((uint16_t *) b_noise.vir + s * 4 * 2048, 4 * 2048, 300 + s * 31, 0.1f);
+            fill_det_bf16((uint16_t *) b_ctx.vir + s * 4 * 2048, 4 * 2048, 400 + s * 37, 0.1f);
+            const int n_ctx_s = (s % 4) + 1; // 1..4 valid ctx tokens
+            for (int r = 0; r < 4; ++r) {
+                int cp = (r < n_ctx_s) ? (anchors[s] - n_ctx_s + r) : -1;
+                ((int32_t *) b_cpos.vir)[s * 4 + r]   = cp;
+                ((int32_t *) b_cslots.vir)[s * 4 + r] = (cp >= 0) ? (cp % 2048) : 2048;
+                fill_rope128_bf16((uint16_t *) b_ccos.vir + (s * 4 + r) * 128, (uint16_t *) b_csin.vir + (s * 4 + r) * 128, std::max(0, cp));
+                int np = anchors[s] + r;
+                ((int32_t *) b_npos.vir)[s * 4 + r] = np;
+                fill_rope128_bf16((uint16_t *) b_ncos.vir + (s * 4 + r) * 128, (uint16_t *) b_nsin.vir + (s * 4 + r) * 128, np);
+            }
+            int32_t * kp = (int32_t *) b_kvpos.vir + s * 2048;
+            for (int j = 0; j < 2048; ++j) kp[j] = (j < anchors[s] - n_ctx_s) ? j : -1;
+        }
+        for (CmmBuf * b : {&b_as, &b_sids, &b_noise, &b_ctx, &b_cslots, &b_cpos, &b_ccos, &b_csin, &b_ncos, &b_nsin, &b_kvpos, &b_npos, &b_kvt})
+            b->flush(0, b->size);
+
+        bind_by_name(k_d8, banks, {
+            {"active_slots", make_io(b_as, 4)}, {"slot_ids", make_io(b_sids, 8 * 4)},
+            {"noise_embd", make_io(b_noise, 8 * 4 * 2048 * 2)}, {"ctx_raw", make_io(b_ctx, 8 * 4 * 2048 * 2)},
+            {"ctx_slots", make_io(b_cslots, 8 * 4 * 4)}, {"ctx_pos", make_io(b_cpos, 8 * 4 * 4)},
+            {"ctx_cos", make_io(b_ccos, 8 * 4 * 128 * 2)}, {"ctx_sin", make_io(b_csin, 8 * 4 * 128 * 2)},
+            {"noise_cos", make_io(b_ncos, 8 * 4 * 128 * 2)}, {"noise_sin", make_io(b_nsin, 8 * 4 * 128 * 2)},
+            {"kv_pos", make_io(b_kvpos, 8 * 2048 * 4)}, {"noise_pos", make_io(b_npos, 8 * 4 * 4)},
+            {"kv_tiles_active", make_io(b_kvt, 8 * 4)},
+            {"draft_kv_k_pool", make_io(kv_k_pool, 8 * SZ_DKV)}, {"draft_kv_v_pool", make_io(kv_v_pool, 8 * SZ_DKV)},
+        }, {
+            {"top16_vals_out", make_io(b_t16v, 8 * 3 * 16 * 4)}, {"top16_ids_out", make_io(b_t16i, 8 * 3 * 16 * 4)},
+            {"sel_hidden_out", make_io(b_selh, 8 * 3 * 256 * 4)}, {"h3_out", make_io(b_h3, 8 * 3 * 2048 * 2)},
+        });
+
+        std::vector<uint8_t> k_snap(8 * SZ_DKV), v_snap(8 * SZ_DKV);
+        memcpy(k_snap.data(), kv_k_pool.vir, 8 * SZ_DKV);
+        memcpy(v_snap.data(), kv_v_pool.vir, 8 * SZ_DKV);
+
+        double ms8 = k_d8.run_ms();
+        b_t16v.invalidate(0, b_t16v.size); b_t16i.invalidate(0, b_t16i.size);
+        b_selh.invalidate(0, b_selh.size); b_h3.invalidate(0, b_h3.size);
+        kv_k_pool.invalidate(0, kv_k_pool.size); kv_v_pool.invalidate(0, kv_v_pool.size);
+
+        // Compare each slot's rows 0..2 against single-slot k_d1 (BLOCK=8 padded with -1 on rows 4..7!)
+        CmmBuf r_noi, r_ctx, r_csl, r_cp, r_cc, r_cs, r_nc, r_ns, r_np;
+        CmmBuf r_t16v, r_t16i, r_selh, r_h7;
+        r_noi.alloc(8 * 2048 * 2, "rnoi"); r_ctx.alloc(8 * 2048 * 2, "rctx");
+        r_csl.alloc(8 * 4, "rcsl"); r_cp.alloc(8 * 4, "rcp"); r_np.alloc(8 * 4, "rnp");
+        r_cc.alloc(8 * 128 * 2, "rcc"); r_cs.alloc(8 * 128 * 2, "rcs");
+        r_nc.alloc(8 * 128 * 2, "rnc"); r_ns.alloc(8 * 128 * 2, "rns");
+        r_t16v.alloc(7 * 16 * 4, "rt16v"); r_t16i.alloc(7 * 16 * 4, "rt16i");
+        r_selh.alloc(7 * 256 * 4, "rselh"); r_h7.alloc(7 * 2048 * 2, "rh7");
+        double ms1_sum = 0;
+        for (int s = 0; s < 8; ++s) {
+            memcpy(kv_k_ref.vir, k_snap.data() + sids[s] * SZ_DKV, SZ_DKV);
+            memcpy(kv_v_ref.vir, v_snap.data() + sids[s] * SZ_DKV, SZ_DKV);
+            kv_k_ref.flush(0, SZ_DKV); kv_v_ref.flush(0, SZ_DKV);
+            memset(r_noi.vir, 0, r_noi.size); memset(r_ctx.vir, 0, r_ctx.size);
+            memcpy(r_noi.vir, (uint16_t *) b_noise.vir + s * 4 * 2048, 4 * 2048 * 2);
+            memcpy(r_ctx.vir, (uint16_t *) b_ctx.vir + s * 4 * 2048, 4 * 2048 * 2);
+            memcpy(r_cc.vir, (uint16_t *) b_ccos.vir + s * 4 * 128, 4 * 128 * 2);
+            memcpy(r_cs.vir, (uint16_t *) b_csin.vir + s * 4 * 128, 4 * 128 * 2);
+            memcpy(r_nc.vir, (uint16_t *) b_ncos.vir + s * 4 * 128, 4 * 128 * 2);
+            memcpy(r_ns.vir, (uint16_t *) b_nsin.vir + s * 4 * 128, 4 * 128 * 2);
+            for (int r = 0; r < 8; ++r) {
+                ((int32_t *) r_csl.vir)[r] = (r < 4) ? ((int32_t *) b_cslots.vir)[s * 4 + r] : 2048;
+                ((int32_t *) r_cp.vir)[r]  = (r < 4) ? ((int32_t *) b_cpos.vir)[s * 4 + r] : -1;
+                ((int32_t *) r_np.vir)[r]  = anchors[s] + r;
+            }
+            for (CmmBuf * b : {&r_noi, &r_ctx, &r_csl, &r_cp, &r_cc, &r_cs, &r_nc, &r_ns, &r_np})
+                b->flush(0, b->size);
+            bind_by_name(k_d1, banks, {
+                {"noise_embd", make_io(r_noi, 8 * 2048 * 2)}, {"ctx_raw", make_io(r_ctx, 8 * 2048 * 2)},
+                {"ctx_slots", make_io(r_csl, 8 * 4)}, {"ctx_pos", make_io(r_cp, 8 * 4)},
+                {"ctx_cos", make_io(r_cc, 8 * 128 * 2)}, {"ctx_sin", make_io(r_cs, 8 * 128 * 2)},
+                {"noise_cos", make_io(r_nc, 8 * 128 * 2)}, {"noise_sin", make_io(r_ns, 8 * 128 * 2)},
+                {"kv_pos", make_io_off(b_kvpos, s * 2048 * 4, 2048 * 4)},
+                {"noise_pos", make_io(r_np, 8 * 4)},
+                {"kv_tiles_active", make_io_off(b_kvt, s * 4, 4)},
+                {"draft_kv_k", make_io(kv_k_ref, SZ_DKV)}, {"draft_kv_v", make_io(kv_v_ref, SZ_DKV)},
+            }, {
+                {"top16_vals_out", make_io(r_t16v, 7 * 16 * 4)}, {"top16_ids_out", make_io(r_t16i, 7 * 16 * 4)},
+                {"sel_hidden_out", make_io(r_selh, 7 * 256 * 4)}, {"h7_out", make_io(r_h7, 7 * 2048 * 2)},
+            });
+            ms1_sum += k_d1.run_ms();
+            r_t16v.invalidate(0, r_t16v.size); r_t16i.invalidate(0, r_t16i.size);
+            r_selh.invalidate(0, r_selh.size); r_h7.invalidate(0, r_h7.size);
+            kv_k_ref.invalidate(0, SZ_DKV); kv_v_ref.invalidate(0, SZ_DKV);
+
+            double h3_ma = 0, sh_ma = 0;
+            double h3_cos = cosine_bf16((uint16_t *) b_h3.vir + s * 3 * 2048, (uint16_t *) r_h7.vir, 3 * 2048, &h3_ma);
+            double sh_cos = cosine_f32((float *) b_selh.vir + s * 3 * 256, (float *) r_selh.vir, 3 * 256, &sh_ma);
+            int top1_eq = 0, top16_eq = 0;
+            const int32_t * id8 = (const int32_t *) b_t16i.vir + s * 3 * 16;
+            const int32_t * id1 = (const int32_t *) r_t16i.vir;
+            for (int r = 0; r < 3; ++r) {
+                if (id8[r * 16] == id1[r * 16]) top1_eq++;
+                for (int k = 0; k < 16; ++k) if (id8[r * 16 + k] == id1[r * 16 + k]) top16_eq++;
+            }
+            // Compare valid ring slots [0..2047] across all 5*2 planes (skipping dummy sink slots 2048..2051!)
+            double kv_dot = 0, kv_na = 0, kv_nb = 0;
+            const uint16_t * pk8 = (const uint16_t *) ((uint8_t *) kv_k_pool.vir + sids[s] * SZ_DKV);
+            const uint16_t * pk1 = (const uint16_t *) kv_k_ref.vir;
+            for (int pl = 0; pl < 10; ++pl) {
+                for (int r = 0; r < 2048; ++r) {
+                    const uint16_t * a = pk8 + ((size_t) pl * 2052 + r) * 128;
+                    const uint16_t * b = pk1 + ((size_t) pl * 2052 + r) * 128;
+                    for (int d = 0; d < 128; ++d) {
+                        double xa = bf16_to_fp32(a[d]), xb = bf16_to_fp32(b[d]);
+                        kv_dot += xa * xb; kv_na += xa * xa; kv_nb += xb * xb;
+                    }
+                }
+            }
+            double kv_cos = kv_dot / (std::sqrt(kv_na * kv_nb) + 1e-12);
+            bool ok = (h3_cos >= 0.9998 && sh_cos >= 0.9998 && kv_cos >= 0.99999 && top1_eq == 3);
+            if (!ok) all_pass = false;
+            printf("  slot[%d](sid=%d,kvt=%d): h3_cos=%.6f(ma=%.4f) sel_cos=%.6f kv_cos=%.6f top1=%d/3 top16=%d/48 %s\n",
+                   s, sids[s], ktiles[s], h3_cos, h3_ma, sh_cos, kv_cos, top1_eq, top16_eq, ok ? "PASS" : "FAIL");
+        }
+        for (int S : {1, 2, 4, 6, 8}) {
+            *(int32_t *) b_as.vir = S;
+            b_as.flush(0, 4);
+            k_d8.run_ms();
+            double sum = 0;
+            for (int it = 0; it < 10; ++it) sum += k_d8.run_ms();
+            printf("  LATENCY draft_8x4 S=%d: %.2f ms (%.2f ms/slot) [vs 8x single-slot %.2f ms, first=%.2f ms]\n",
+                   S, sum / 10.0, sum / 10.0 / S, ms1_sum, ms8);
         }
     }
 
@@ -1157,6 +1341,340 @@ int main(int argc, char ** argv) {
                     for (int it = 0; it < 5; ++it) sum += k_v4.run_ms();
                     double avg = sum / 5.0;
                     printf("  LATENCY verify_4x8 ctx=%4d S=%d (vr=8): %.2f ms (%.2f ms/slot)\n",
+                           ctx_len, S, avg, avg / S);
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // TEST 4: qwen4_verify_8x4_fused vs single-slot verify8 (S=8 x T=4 = 32 rows)
+        // ---------------------------------------------------------------------
+        if (mode == "all" || mode == "verify8x4") {
+            printf("\n=== TEST 4: qwen4_verify_8x4_fused vs single-slot verify8 (8 slots, Round 1 + Round 2 rollback + ALL-SPARSE!) ===\n");
+            LoadedKernel k_v8x4;
+            k_v8x4.load(mu_dir + "/qwen4_verify_8x4_fused_v248320.axmodel");
+
+            CmmBuf dk_pool, du_pool, dg_pool, dc_pool;
+            dk_pool.alloc(16 * SZ_DK, "dk_pool8"); du_pool.alloc(16 * SZ_DU, "du_pool8");
+            dg_pool.alloc(16 * SZ_DG, "dg_pool8"); dc_pool.alloc(16 * SZ_DC, "dc_pool8");
+
+            CmmBuf v_tok, v_ple, v_as, v_sids, v_np, v_sa, v_vr, v_pdel, v_odel, v_pos, v_kvl, v_cloc, v_pg, v_qc, v_qs, v_ic, v_is, v_cbb;
+            CmmBuf v_aid, v_aval, v_ctx, v_hfin, v_pout, v_tout;
+            v_tok.alloc(8 * 4 * 2048 * 2, "v8tok"); v_ple.alloc(8 * 4 * 2048 * 2, "v8ple");
+            v_as.alloc(4, "v8as"); v_sids.alloc(8 * 4, "v8sids"); v_np.alloc(8 * 4, "v8np"); v_sa.alloc(8 * 4, "v8sa");
+            v_vr.alloc(8 * 4, "v8vr"); v_pdel.alloc(8 * 4, "v8pdel"); v_odel.alloc(8 * 4, "v8odel");
+            v_pos.alloc(8 * 4 * 4, "v8pos"); v_kvl.alloc(8 * 4, "v8kvl"); v_cloc.alloc(8 * 2 * 4, "v8cloc");
+            v_pg.alloc(8 * 1024 * 4, "v8pg");
+            v_qc.alloc(8 * 4 * 32 * 2, "v8qc"); v_qs.alloc(8 * 4 * 32 * 2, "v8qs");
+            v_ic.alloc(8 * 4 * 32 * 2, "v8ic"); v_is.alloc(8 * 4 * 32 * 2, "v8is"); v_cbb.alloc(8 * 4, "v8cbb");
+            v_aid.alloc(8 * 4 * 4, "v8aid"); v_aval.alloc(8 * 4 * 4, "v8aval");
+            v_ctx.alloc(8 * 4 * 2048 * 2, "v8ctx"); v_hfin.alloc(8 * 4 * 2048 * 2, "v8hfin");
+            v_pout.alloc(8 * 4 * 8192 * 2, "v8pout"); v_tout.alloc(8 * 4 * 10 * 4 * 128 * 2, "v8tout");
+
+            // All 8 slots (permuted), mixed verify_rows (1..4), mixed dense & sparse (pos up to 2816 < 32*256)!
+            const int sids[8]     = {3, 0, 7, 1, 5, 2, 6, 4};
+            const int vrows[8]    = {4, 3, 4, 2, 4, 1, 4, 3};
+            const int base_pos[8] = {0, 12, 255, 512, 1024, 2046, 2304, 2816};
+            const int r2_acc[8]   = {3, 2, 4, 1, 3, 1, 2, 3};
+
+            fill_det_bf16((uint16_t *) qsa_cache.vir, (size_t) (256ULL * 10 * 2 * 256 * 2 * 256), 2777, 0.05f);
+            fill_det_bf16((uint16_t *) qsa_idx.vir, (size_t) (256ULL * 10 * 64 * 128), 2888, 0.05f);
+            fill_det_bf16((uint16_t *) qsa_tail.vir, (size_t) (256ULL * 10 * 4 * 128), 2999, 0.05f);
+            qsa_cache.flush(0, qsa_cache.size); qsa_idx.flush(0, qsa_idx.size); qsa_tail.flush(0, qsa_tail.size);
+            memset(gdn_s_pool.vir, 0, gdn_s_pool.size); gdn_s_pool.flush(0, gdn_s_pool.size);
+            memset(gdn_c_pool.vir, 0, gdn_c_pool.size); gdn_c_pool.flush(0, gdn_c_pool.size);
+            memset(ple_s_pool.vir, 0, ple_s_pool.size); ple_s_pool.flush(0, ple_s_pool.size);
+
+            std::vector<uint8_t> qc_snap(qsa_cache.size), qi_snap(qsa_idx.size), qt_snap(qsa_tail.size);
+            memcpy(qc_snap.data(), qsa_cache.vir, qc_snap.size());
+            memcpy(qi_snap.data(), qsa_idx.vir, qi_snap.size());
+            memcpy(qt_snap.data(), qsa_tail.vir, qt_snap.size());
+
+            std::vector<uint16_t> r1_tok(32 * 2048), r1_ple(32 * 2048), r2_tok(32 * 2048), r2_ple(32 * 2048);
+            {
+                std::ifstream rf(mu_dir + "/real_tok.bin", std::ios::binary);
+                if (rf) {
+                    rf.read((char *) r1_tok.data(), (std::streamsize) (32 * 2048 * 2));
+                    for (int i = 0; i < 32; ++i) {
+                        memcpy(r1_ple.data() + i * 2048, r1_tok.data() + ((i + 1) % 32) * 2048, 2048 * 2);
+                        memcpy(r2_tok.data() + i * 2048, r1_tok.data() + ((i + 7) % 32) * 2048, 2048 * 2);
+                        memcpy(r2_ple.data() + i * 2048, r1_tok.data() + ((i + 8) % 32) * 2048, 2048 * 2);
+                    }
+                } else {
+                    fill_det_bf16(r1_tok.data(), r1_tok.size(), 3100, 0.015f);
+                    fill_det_bf16(r1_ple.data(), r1_ple.size(), 3200, 0.015f);
+                    fill_det_bf16(r2_tok.data(), r2_tok.size(), 3300, 0.015f);
+                    fill_det_bf16(r2_ple.data(), r2_ple.size(), 3400, 0.015f);
+                }
+            }
+
+            bind_by_name(k_v8x4, banks, {
+                {"tok_embd_in", make_io(v_tok, 8 * 4 * 2048 * 2)}, {"ple_embd", make_io(v_ple, 8 * 4 * 2048 * 2)},
+                {"active_slots", make_io(v_as, 4)}, {"slot_ids", make_io(v_sids, 32)}, {"nprev_i", make_io(v_np, 32)},
+                {"state_active_f", make_io(v_sa, 32)}, {"verify_rows", make_io(v_vr, 32)},
+                {"prev_delta_idx", make_io(v_pdel, 32)}, {"out_delta_idx", make_io(v_odel, 32)},
+                {"positions", make_io(v_pos, 8 * 4 * 4)}, {"kv_lengths", make_io(v_kvl, 32)},
+                {"cache_locations", make_io(v_cloc, 8 * 2 * 4)}, {"pages", make_io(v_pg, 8 * 1024 * 4)},
+                {"q_cos", make_io(v_qc, 8 * 4 * 32 * 2)}, {"q_sin", make_io(v_qs, 8 * 4 * 32 * 2)},
+                {"index_cos", make_io(v_ic, 8 * 4 * 32 * 2)}, {"index_sin", make_io(v_is, 8 * 4 * 32 * 2)},
+                {"cos_block_base", make_io(v_cbb, 32)},
+                {"gdn_state_pool", make_io(gdn_s_pool, 8 * SZ_GS)}, {"gdn_conv_pool", make_io(gdn_c_pool, 8 * SZ_GC)},
+                {"ple_state_pool", make_io(ple_s_pool, 8 * SZ_PLE)},
+                {"qsa_cache", make_io(qsa_cache, SZ_QC_DECL)}, {"qsa_index_cache", make_io(qsa_idx, SZ_QI_DECL)}, {"qsa_raw_tail", make_io(qsa_tail, SZ_QT_DECL)},
+                {"delta_k_pool", make_io(dk_pool, 16 * SZ_DK)}, {"delta_u_pool", make_io(du_pool, 16 * SZ_DU)},
+                {"delta_g_pool", make_io(dg_pool, 16 * SZ_DG)}, {"delta_conv_pool", make_io(dc_pool, 16 * SZ_DC)},
+            }, {
+                {"argmax_ids_out", make_io(v_aid, 8 * 4 * 4)}, {"argmax_vals_out", make_io(v_aval, 8 * 4 * 4)},
+                {"ctx_raw_out", make_io(v_ctx, 8 * 4 * 2048 * 2)}, {"h_final_out", make_io(v_hfin, 8 * 4 * 2048 * 2)},
+                {"ple_norm_out", make_io(v_pout, 8 * 4 * 8192 * 2)}, {"qsa_tail_rows_out", make_io(v_tout, 8 * 4 * 10 * 4 * 128 * 2)},
+            });
+
+            auto prep_round8 = [&](int round) {
+                *(int32_t *) v_as.vir = 8;
+                memcpy(v_tok.vir, round == 1 ? r1_tok.data() : r2_tok.data(), 32 * 2048 * 2);
+                memcpy(v_ple.vir, round == 1 ? r1_ple.data() : r2_ple.data(), 32 * 2048 * 2);
+                for (int s = 0; s < 8; ++s) {
+                    int c0 = base_pos[s] + (round == 2 ? r2_acc[s] : 0);
+                    ((int32_t *) v_sids.vir)[s] = sids[s];
+                    ((int32_t *) v_np.vir)[s]   = (round == 2) ? r2_acc[s] : 0;
+                    ((float *)   v_sa.vir)[s]   = (base_pos[s] > 0) ? 1.0f : 0.0f;
+                    ((int32_t *) v_vr.vir)[s]   = vrows[s];
+                    ((int32_t *) v_pdel.vir)[s] = sids[s] * 2 + (round == 2 ? 0 : 1);
+                    ((int32_t *) v_odel.vir)[s] = sids[s] * 2 + (round == 2 ? 1 : 0);
+                    ((int32_t *) v_kvl.vir)[s]  = c0 + vrows[s];
+                    ((int32_t *) v_cloc.vir)[s * 2 + 0] = c0 / 256;
+                    ((int32_t *) v_cloc.vir)[s * 2 + 1] = c0 % 256;
+                    ((int32_t *) v_cbb.vir)[s] = c0 / 4;
+                    for (int r = 0; r < 4; ++r) {
+                        ((int32_t *) v_pos.vir)[s * 4 + r] = c0 + r;
+                        fill_rope32_bf16((uint16_t *) v_qc.vir + (s * 4 + r) * 32, (uint16_t *) v_qs.vir + (s * 4 + r) * 32, c0 + r);
+                        fill_rope32_bf16((uint16_t *) v_ic.vir + (s * 4 + r) * 32, (uint16_t *) v_is.vir + (s * 4 + r) * 32, c0 / 4 + r);
+                    }
+                    int32_t * pg_s = (int32_t *) v_pg.vir + s * 1024;
+                    for (int p = 0; p < 1024; ++p) pg_s[p] = sids[s] * 32 + (p % 32);
+                }
+                for (CmmBuf * b : {&v_tok, &v_ple, &v_as, &v_sids, &v_np, &v_sa, &v_vr, &v_pdel, &v_odel, &v_pos, &v_kvl, &v_cloc, &v_pg, &v_qc, &v_qs, &v_ic, &v_is, &v_cbb})
+                    b->flush(0, b->size);
+            };
+
+            prep_round8(1);
+            double ms_r1 = k_v8x4.run_ms();
+            v_aid.invalidate(0, v_aid.size); v_hfin.invalidate(0, v_hfin.size); v_ctx.invalidate(0, v_ctx.size);
+            v_pout.invalidate(0, v_pout.size); v_tout.invalidate(0, v_tout.size);
+            std::vector<int32_t> r1_aid8(32); std::vector<uint16_t> r1_hf8(32 * 2048), r1_ctx8(32 * 2048);
+            memcpy(r1_aid8.data(), v_aid.vir, 32 * 4);
+            memcpy(r1_hf8.data(), v_hfin.vir, 32 * 2048 * 2);
+            memcpy(r1_ctx8.data(), v_ctx.vir, 32 * 2048 * 2);
+
+            for (int s = 0; s < 8; ++s) {
+                int na = r2_acc[s];
+                uint16_t * ps = (uint16_t *) ((uint8_t *) ple_s_pool.vir + sids[s] * SZ_PLE);
+                memmove(ps, ps + na * 8192, (9 - na) * 8192 * 2);
+                memcpy(ps + (9 - na) * 8192, (uint16_t *) v_pout.vir + s * 4 * 8192, na * 8192 * 2);
+                int end_pos = base_pos[s] + na - 1;
+                int phys_p = sids[s] * 32 + ((end_pos / 256) % 32);
+                for (int ql = 0; ql < 10; ++ql) {
+                    const uint16_t * src = (uint16_t *) v_tout.vir + ((s * 4 + (na - 1)) * 10 + ql) * 4 * 128;
+                    uint16_t * dst = (uint16_t *) qsa_tail.vir + (phys_p * 10 + ql) * 4 * 128;
+                    memcpy(dst, src, 4 * 128 * 2);
+                }
+            }
+            ple_s_pool.flush(0, ple_s_pool.size); qsa_tail.flush(0, qsa_tail.size);
+
+            prep_round8(2);
+            double ms_r2 = k_v8x4.run_ms();
+            v_aid.invalidate(0, v_aid.size); v_hfin.invalidate(0, v_hfin.size); v_ctx.invalidate(0, v_ctx.size);
+            std::vector<int32_t> r2_aid8(32); std::vector<uint16_t> r2_hf8(32 * 2048), r2_ctx8(32 * 2048);
+            memcpy(r2_aid8.data(), v_aid.vir, 32 * 4);
+            memcpy(r2_hf8.data(), v_hfin.vir, 32 * 2048 * 2);
+            memcpy(r2_ctx8.data(), v_ctx.vir, 32 * 2048 * 2);
+
+            // Replay all 8 slots independently on single-slot k_v8!
+            memcpy(qsa_cache.vir, qc_snap.data(), qc_snap.size()); qsa_cache.flush(0, qc_snap.size());
+            memcpy(qsa_idx.vir, qi_snap.data(), qi_snap.size()); qsa_idx.flush(0, qi_snap.size());
+            memcpy(qsa_tail.vir, qt_snap.data(), qt_snap.size()); qsa_tail.flush(0, qt_snap.size());
+
+            for (int s = 0; s < 8; ++s) {
+                memset(r_gs.vir, 0, SZ_GS); r_gs.flush(0, SZ_GS);
+                memset(r_gc.vir, 0, SZ_GC); r_gc.flush(0, SZ_GC);
+                memset(r_ps.vir, 0, SZ_PLE); r_ps.flush(0, SZ_PLE);
+
+                auto run_ref8 = [&](int round) {
+                    int c0 = base_pos[s] + (round == 2 ? r2_acc[s] : 0);
+                    memset(r_tok.vir, 0, 8 * 2048 * 2); memset(r_ple.vir, 0, 8 * 2048 * 2);
+                    memcpy(r_tok.vir, (round == 1 ? r1_tok.data() : r2_tok.data()) + s * 4 * 2048, 4 * 2048 * 2);
+                    memcpy(r_ple.vir, (round == 1 ? r1_ple.data() : r2_ple.data()) + s * 4 * 2048, 4 * 2048 * 2);
+                    *(int32_t *) r_np.vir = (round == 2) ? r2_acc[s] : 0;
+                    *(float *)   r_sa.vir = (base_pos[s] > 0) ? 1.0f : 0.0f;
+                    *(int32_t *) r_vr.vir = vrows[s];
+                    *(int32_t *) r_kvl.vir = c0 + vrows[s];
+                    ((int32_t *) r_cloc.vir)[0] = c0 / 256; ((int32_t *) r_cloc.vir)[1] = c0 % 256;
+                    *(int32_t *) r_cbb.vir = c0 / 4;
+                    for (int r = 0; r < 8; ++r) {
+                        ((int32_t *) r_pos.vir)[r] = c0 + r;
+                        fill_rope32_bf16((uint16_t *) r_qc.vir + r * 32, (uint16_t *) r_qs.vir + r * 32, c0 + r);
+                    }
+                    for (int j = 0; j < 4; ++j)
+                        fill_rope32_bf16((uint16_t *) r_ic.vir + j * 32, (uint16_t *) r_is.vir + j * 32, c0 / 4 + j);
+                    for (int p = 0; p < 1024; ++p) ((int32_t *) r_pg.vir)[p] = sids[s] * 32 + (p % 32);
+                    for (CmmBuf * b : {&r_tok, &r_ple, &r_np, &r_sa, &r_vr, &r_pos, &r_kvl, &r_cloc, &r_pg, &r_qc, &r_qs, &r_ic, &r_is, &r_cbb})
+                        b->flush(0, b->size);
+                    CmmBuf & pk = (round == 2) ? r_ok : r_pk;
+                    CmmBuf & pu = (round == 2) ? r_ou : r_pu;
+                    CmmBuf & pg = (round == 2) ? r_og : r_pgb;
+                    CmmBuf & pc = (round == 2) ? r_oc : r_pc;
+                    CmmBuf & ok = (round == 2) ? r_pk : r_ok;
+                    CmmBuf & ou = (round == 2) ? r_pu : r_ou;
+                    CmmBuf & og = (round == 2) ? r_pgb : r_og;
+                    CmmBuf & oc = (round == 2) ? r_pc : r_oc;
+                    bind_by_name(k_v8, banks, {
+                        {"tok_embd_in", make_io(r_tok, 8 * 2048 * 2)}, {"ple_embd", make_io(r_ple, 8 * 2048 * 2)},
+                        {"nprev_i", make_io(r_np, 4)}, {"state_active_f", make_io(r_sa, 4)}, {"verify_rows", make_io(r_vr, 4)},
+                        {"positions", make_io(r_pos, 8 * 4)}, {"kv_length", make_io(r_kvl, 4)}, {"cache_location", make_io(r_cloc, 8)},
+                        {"pages", make_io(r_pg, 1024 * 4)}, {"q_cos", make_io(r_qc, 8 * 32 * 2)}, {"q_sin", make_io(r_qs, 8 * 32 * 2)},
+                        {"index_cos", make_io(r_ic, 4 * 32 * 2)}, {"index_sin", make_io(r_is, 4 * 32 * 2)}, {"cos_block_base", make_io(r_cbb, 4)},
+                        {"gdn_state", make_io(r_gs, SZ_GS)}, {"gdn_conv", make_io(r_gc, SZ_GC)}, {"ple_state", make_io(r_ps, SZ_PLE)},
+                        {"qsa_cache", make_io(qsa_cache, SZ_QC_DECL)}, {"qsa_index_cache", make_io(qsa_idx, SZ_QI_DECL)}, {"qsa_raw_tail", make_io(qsa_tail, SZ_QT_DECL)},
+                        {"prev_k_bank", make_io(pk, SZ_DK)}, {"prev_u_bank", make_io(pu, SZ_DU)},
+                        {"prev_g_bank", make_io(pg, SZ_DG)}, {"prev_conv_bank", make_io(pc, SZ_DC)},
+                    }, {
+                        {"argmax_ids_out", make_io(r_aid, 8 * 4)}, {"argmax_vals_out", make_io(r_aval, 8 * 4)},
+                        {"ctx_raw_out", make_io(r_ctx, 8 * 2048 * 2)}, {"h_final_out", make_io(r_hfin, 8 * 2048 * 2)},
+                        {"ple_norm_out", make_io(r_pout, 8 * 8192 * 2)}, {"qsa_tail_rows_out", make_io(r_tout, 8 * 10 * 4 * 128 * 2)},
+                        {"out_k_bank", make_io(ok, SZ_DK)}, {"out_u_bank", make_io(ou, SZ_DU)},
+                        {"out_g_bank", make_io(og, SZ_DG)}, {"out_conv_bank", make_io(oc, SZ_DC)},
+                    });
+                    k_v8.run_ms();
+                    r_aid.invalidate(0, r_aid.size); r_hfin.invalidate(0, r_hfin.size); r_ctx.invalidate(0, r_ctx.size);
+                    r_pout.invalidate(0, r_pout.size); r_tout.invalidate(0, r_tout.size);
+                };
+
+                run_ref8(1);
+                double h1_cos = cosine_bf16(r1_hf8.data() + s * 4 * 2048, (uint16_t *) r_hfin.vir, (size_t) vrows[s] * 2048);
+                double c1_cos = cosine_bf16(r1_ctx8.data() + s * 4 * 2048, (uint16_t *) r_ctx.vir, (size_t) vrows[s] * 2048);
+                int eq1 = 0;
+                for (int r = 0; r < vrows[s]; ++r) if (r1_aid8[s * 4 + r] == ((int32_t *) r_aid.vir)[r]) eq1++;
+
+                int na = r2_acc[s];
+                uint16_t * ps = (uint16_t *) r_ps.vir;
+                memmove(ps, ps + na * 8192, (9 - na) * 8192 * 2);
+                memcpy(ps + (9 - na) * 8192, r_pout.vir, na * 8192 * 2);
+                r_ps.flush(0, SZ_PLE);
+                int end_pos = base_pos[s] + na - 1;
+                int phys_p = sids[s] * 32 + ((end_pos / 256) % 32);
+                for (int ql = 0; ql < 10; ++ql) {
+                    memcpy((uint16_t *) qsa_tail.vir + (phys_p * 10 + ql) * 4 * 128,
+                           (uint16_t *) r_tout.vir + ((na - 1) * 10 + ql) * 4 * 128, 4 * 128 * 2);
+                }
+                qsa_tail.flush(0, qsa_tail.size);
+
+                run_ref8(2);
+                double h2_cos = cosine_bf16(r2_hf8.data() + s * 4 * 2048, (uint16_t *) r_hfin.vir, (size_t) vrows[s] * 2048);
+                double c2_cos = cosine_bf16(r2_ctx8.data() + s * 4 * 2048, (uint16_t *) r_ctx.vir, (size_t) vrows[s] * 2048);
+                int eq2 = 0;
+                for (int r = 0; r < vrows[s]; ++r) if (r2_aid8[s * 4 + r] == ((int32_t *) r_aid.vir)[r]) eq2++;
+
+                bool ok = (h1_cos >= 0.990 && c1_cos >= 0.995 && eq1 >= vrows[s] - 1 &&
+                           h2_cos >= 0.950 && c2_cos >= 0.970 && eq2 >= vrows[s] - 1);
+                if (!ok) all_pass = false;
+                printf("  slot[%d](sid=%d,pos=%4d,vr=%d,acc=%d): R1 h=%.6f ctx=%.6f eq=%d/%d | R2 h=%.6f ctx=%.6f eq=%d/%d %s\n",
+                       s, sids[s], base_pos[s], vrows[s], na, h1_cos, c1_cos, eq1, vrows[s], h2_cos, c2_cos, eq2, vrows[s], ok ? "PASS" : "FAIL");
+            }
+            printf("  R1=%.2f ms, R2=%.2f ms\n", ms_r1, ms_r2);
+
+            // ALL-SPARSE 8 slots (pos = 4096..4124, disjoint 32 pages/slot -> ZERO aliasing!)
+            {
+                const int sp_pos[8] = {4096, 4100, 4104, 4108, 4112, 4116, 4120, 4124};
+                memcpy(qsa_cache.vir, qc_snap.data(), qc_snap.size()); qsa_cache.flush(0, qc_snap.size());
+                memcpy(qsa_idx.vir, qi_snap.data(), qi_snap.size()); qsa_idx.flush(0, qi_snap.size());
+                memcpy(qsa_tail.vir, qt_snap.data(), qt_snap.size()); qsa_tail.flush(0, qt_snap.size());
+                memset(gdn_s_pool.vir, 0, gdn_s_pool.size); gdn_s_pool.flush(0, gdn_s_pool.size);
+                memset(gdn_c_pool.vir, 0, gdn_c_pool.size); gdn_c_pool.flush(0, gdn_c_pool.size);
+                memset(ple_s_pool.vir, 0, ple_s_pool.size); ple_s_pool.flush(0, ple_s_pool.size);
+                *(int32_t *) v_as.vir = 8;
+                memcpy(v_tok.vir, r1_tok.data(), 32 * 2048 * 2); memcpy(v_ple.vir, r1_ple.data(), 32 * 2048 * 2);
+                for (int s = 0; s < 8; ++s) {
+                    int c0 = sp_pos[s];
+                    ((int32_t *) v_sids.vir)[s] = sids[s]; ((int32_t *) v_np.vir)[s] = 0; ((float *) v_sa.vir)[s] = 1.0f;
+                    ((int32_t *) v_vr.vir)[s] = 4; ((int32_t *) v_pdel.vir)[s] = sids[s] * 2 + 1; ((int32_t *) v_odel.vir)[s] = sids[s] * 2;
+                    ((int32_t *) v_kvl.vir)[s] = c0 + 4; ((int32_t *) v_cloc.vir)[s * 2 + 0] = c0 / 256; ((int32_t *) v_cloc.vir)[s * 2 + 1] = c0 % 256;
+                    ((int32_t *) v_cbb.vir)[s] = c0 / 4;
+                    for (int r = 0; r < 4; ++r) {
+                        ((int32_t *) v_pos.vir)[s * 4 + r] = c0 + r;
+                        fill_rope32_bf16((uint16_t *) v_qc.vir + (s * 4 + r) * 32, (uint16_t *) v_qs.vir + (s * 4 + r) * 32, c0 + r);
+                        fill_rope32_bf16((uint16_t *) v_ic.vir + (s * 4 + r) * 32, (uint16_t *) v_is.vir + (s * 4 + r) * 32, c0 / 4 + r);
+                    }
+                    for (int p = 0; p < 1024; ++p) ((int32_t *) v_pg.vir)[s * 1024 + p] = sids[s] * 32 + (p % 32);
+                }
+                for (CmmBuf * b : {&v_tok, &v_ple, &v_as, &v_sids, &v_np, &v_sa, &v_vr, &v_pdel, &v_odel, &v_pos, &v_kvl, &v_cloc, &v_pg, &v_qc, &v_qs, &v_ic, &v_is, &v_cbb}) b->flush(0, b->size);
+                k_v8x4.run_ms(); v_aid.invalidate(0, v_aid.size); v_hfin.invalidate(0, v_hfin.size); v_ctx.invalidate(0, v_ctx.size);
+                memcpy(r1_aid8.data(), v_aid.vir, 32 * 4); memcpy(r1_hf8.data(), v_hfin.vir, 32 * 2048 * 2); memcpy(r1_ctx8.data(), v_ctx.vir, 32 * 2048 * 2);
+                memcpy(qsa_cache.vir, qc_snap.data(), qc_snap.size()); qsa_cache.flush(0, qc_snap.size());
+                memcpy(qsa_idx.vir, qi_snap.data(), qi_snap.size()); qsa_idx.flush(0, qi_snap.size());
+                memcpy(qsa_tail.vir, qt_snap.data(), qt_snap.size()); qsa_tail.flush(0, qt_snap.size());
+                for (int s = 0; s < 8; ++s) {
+                    int c0 = sp_pos[s];
+                    memset(r_gs.vir, 0, SZ_GS); r_gs.flush(0, SZ_GS); memset(r_gc.vir, 0, SZ_GC); r_gc.flush(0, SZ_GC); memset(r_ps.vir, 0, SZ_PLE); r_ps.flush(0, SZ_PLE);
+                    memset(r_tok.vir, 0, 8 * 2048 * 2); memset(r_ple.vir, 0, 8 * 2048 * 2);
+                    memcpy(r_tok.vir, r1_tok.data() + s * 4 * 2048, 4 * 2048 * 2); memcpy(r_ple.vir, r1_ple.data() + s * 4 * 2048, 4 * 2048 * 2);
+                    *(int32_t *) r_np.vir = 0; *(float *) r_sa.vir = 1.0f; *(int32_t *) r_vr.vir = 4; *(int32_t *) r_kvl.vir = c0 + 4;
+                    ((int32_t *) r_cloc.vir)[0] = c0 / 256; ((int32_t *) r_cloc.vir)[1] = c0 % 256; *(int32_t *) r_cbb.vir = c0 / 4;
+                    for (int r = 0; r < 8; ++r) { ((int32_t *) r_pos.vir)[r] = c0 + r; fill_rope32_bf16((uint16_t *) r_qc.vir + r * 32, (uint16_t *) r_qs.vir + r * 32, c0 + r); }
+                    for (int j = 0; j < 4; ++j) fill_rope32_bf16((uint16_t *) r_ic.vir + j * 32, (uint16_t *) r_is.vir + j * 32, c0 / 4 + j);
+                    for (int p = 0; p < 1024; ++p) ((int32_t *) r_pg.vir)[p] = sids[s] * 32 + (p % 32);
+                    for (CmmBuf * b : {&r_tok, &r_ple, &r_np, &r_sa, &r_vr, &r_pos, &r_kvl, &r_cloc, &r_pg, &r_qc, &r_qs, &r_ic, &r_is, &r_cbb}) b->flush(0, b->size);
+                    bind_by_name(k_v8, banks, {
+                        {"tok_embd_in", make_io(r_tok, 8 * 2048 * 2)}, {"ple_embd", make_io(r_ple, 8 * 2048 * 2)},
+                        {"nprev_i", make_io(r_np, 4)}, {"state_active_f", make_io(r_sa, 4)}, {"verify_rows", make_io(r_vr, 4)},
+                        {"positions", make_io(r_pos, 8 * 4)}, {"kv_length", make_io(r_kvl, 4)}, {"cache_location", make_io(r_cloc, 8)},
+                        {"pages", make_io(r_pg, 1024 * 4)}, {"q_cos", make_io(r_qc, 8 * 32 * 2)}, {"q_sin", make_io(r_qs, 8 * 32 * 2)},
+                        {"index_cos", make_io(r_ic, 4 * 32 * 2)}, {"index_sin", make_io(r_is, 4 * 32 * 2)}, {"cos_block_base", make_io(r_cbb, 4)},
+                        {"gdn_state", make_io(r_gs, SZ_GS)}, {"gdn_conv", make_io(r_gc, SZ_GC)}, {"ple_state", make_io(r_ps, SZ_PLE)},
+                        {"qsa_cache", make_io(qsa_cache, SZ_QC_DECL)}, {"qsa_index_cache", make_io(qsa_idx, SZ_QI_DECL)}, {"qsa_raw_tail", make_io(qsa_tail, SZ_QT_DECL)},
+                        {"prev_k_bank", make_io(r_pk, SZ_DK)}, {"prev_u_bank", make_io(r_pu, SZ_DU)},
+                        {"prev_g_bank", make_io(r_pgb, SZ_DG)}, {"prev_conv_bank", make_io(r_pc, SZ_DC)},
+                    }, {
+                        {"argmax_ids_out", make_io(r_aid, 8 * 4)}, {"argmax_vals_out", make_io(r_aval, 8 * 4)},
+                        {"ctx_raw_out", make_io(r_ctx, 8 * 2048 * 2)}, {"h_final_out", make_io(r_hfin, 8 * 2048 * 2)},
+                        {"ple_norm_out", make_io(r_pout, 8 * 8192 * 2)}, {"qsa_tail_rows_out", make_io(r_tout, 8 * 10 * 4 * 128 * 2)},
+                        {"out_k_bank", make_io(r_ok, SZ_DK)}, {"out_u_bank", make_io(r_ou, SZ_DU)},
+                        {"out_g_bank", make_io(r_og, SZ_DG)}, {"out_conv_bank", make_io(r_oc, SZ_DC)},
+                    });
+                    k_v8.run_ms(); r_aid.invalidate(0, r_aid.size); r_hfin.invalidate(0, r_hfin.size); r_ctx.invalidate(0, r_ctx.size);
+                    double hc = cosine_bf16(r1_hf8.data() + s * 4 * 2048, (uint16_t *) r_hfin.vir, 4 * 2048);
+                    double cc = cosine_bf16(r1_ctx8.data() + s * 4 * 2048, (uint16_t *) r_ctx.vir, 4 * 2048);
+                    int eq = 0; for (int r = 0; r < 4; ++r) if (r1_aid8[s * 4 + r] == ((int32_t *) r_aid.vir)[r]) eq++;
+                    bool ok = (hc >= 0.970 && cc >= 0.995 && eq >= 3);
+                    if (!ok) all_pass = false;
+                    printf("  ALL-SPARSE slot[%d](pos=%d): h=%.6f ctx=%.6f eq=%d/4 %s\n", s, c0, hc, cc, eq, ok ? "PASS" : "FAIL");
+                }
+            }
+
+            // Latency sweep S = 1, 2, 4, 6, 8 at ctx = 64, 1024, 4096 (all vr=4, nprev=3)
+            for (int ctx_len : {64, 1024, 4096}) {
+                for (int s = 0; s < 8; ++s) {
+                    ((int32_t *) v_sids.vir)[s] = s;
+                    ((int32_t *) v_np.vir)[s] = 3;
+                    ((float *)   v_sa.vir)[s] = 1.0f;
+                    ((int32_t *) v_vr.vir)[s] = 4;
+                    ((int32_t *) v_pdel.vir)[s] = s * 2;
+                    ((int32_t *) v_odel.vir)[s] = s * 2 + 1;
+                    ((int32_t *) v_kvl.vir)[s] = ctx_len + 4;
+                    ((int32_t *) v_cloc.vir)[s * 2 + 0] = ctx_len / 256;
+                    ((int32_t *) v_cloc.vir)[s * 2 + 1] = ctx_len % 256;
+                    ((int32_t *) v_cbb.vir)[s] = ctx_len / 4;
+                    for (int r = 0; r < 4; ++r) ((int32_t *) v_pos.vir)[s * 4 + r] = ctx_len + r;
+                    for (int p = 0; p < 1024; ++p) ((int32_t *) v_pg.vir)[s * 1024 + p] = s * 32 + (p % 32);
+                }
+                for (CmmBuf * b : {&v_sids, &v_np, &v_sa, &v_vr, &v_pdel, &v_odel, &v_pos, &v_kvl, &v_cloc, &v_pg, &v_cbb})
+                    b->flush(0, b->size);
+                for (int S : {1, 2, 4, 6, 8}) {
+                    *(int32_t *) v_as.vir = S; v_as.flush(0, 4);
+                    k_v8x4.run_ms();
+                    double sum = 0;
+                    for (int it = 0; it < 5; ++it) sum += k_v8x4.run_ms();
+                    double avg = sum / 5.0;
+                    printf("  LATENCY verify_8x4 ctx=%4d S=%d (vr=4): %.2f ms (%.2f ms/slot)\n",
                            ctx_len, S, avg, avg / S);
                 }
             }

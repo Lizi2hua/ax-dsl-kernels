@@ -23,7 +23,7 @@ from qwen4_batch8_ops import (
     gdn_batch8_layer,
     hc_read_bp,
     hc_write_bp,
-    moe_verify8_layer,
+    moe_batch8_layer,
     ple_batch8_bp,
     qsa_batch8_layer,
     streaming_lm_head_argmax,
@@ -73,7 +73,7 @@ def _run_gdn_moe_b8(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=B_MAX,
     )
-    ffn_out = moe_verify8_layer(
+    ffn_out = moe_batch8_layer(
         mixed_f, li, active_slots,
         moe_route, moe_route_s, moe_route_s2,
         moe_shared_gate,
@@ -122,7 +122,7 @@ def _run_qsa_moe_b8(
         x_c, hc_ffn_norm, hc_ffn_down, hc_ffn_down_s, hc_ffn_up, hc_ffn_up_s, hc_ffn_inject,
         li, core, f"{tag}_hf", rows=B_MAX,
     )
-    ffn_out = moe_verify8_layer(
+    ffn_out = moe_batch8_layer(
         mixed_f, li, active_slots,
         moe_route, moe_route_s, moe_route_s2,
         moe_shared_gate,
