@@ -124,8 +124,6 @@ def build_27b_256k_multislot_metadata(nb=16, max_slots=8, pages=1024, seed=1, sc
     bank_tensors["b0_attn_q_conv_state_in"] = q_conv_pool
     bank_tensors["b0_attn_k_conv_state_in"] = k_conv_pool
     bank_tensors["b0_attn_v_conv_state_in"] = v_conv_pool
-    for name, pool in out_pools.items():
-        bank_tensors[f"b0_attn_{name}"] = pool  # passed whole, like the live pools
     for j in range(nb):  # one FP8 pool per attention layer
         bank_tensors[f"b3_kv{j}"] = torch.zeros((pages, 2, PAGE, KVH, HD), dtype=torch.uint8).view(torch.float8_e4m3fn)
     return layout, bank_tensors

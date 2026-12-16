@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Multi-concurrency correctness + throughput of the Qwen3.8-27B package on an AX8860 board.
 
-    python3 test_np.py <package dir> [--np 8] [--lanes 1,2,4,8] [--port 18150] [--tokens 128]
+    python3 test_np.py <package dir> [--np 8] [--lanes 1,2,4,8] [--port 18150] [--tokens 128] [--images 4,8]
 
 For every lane count N: N concurrent /completion requests against a server at -np NP.
   1. the same prompt on every lane, greedy  -> all N outputs must be byte-identical to the -np 1 reference
   2. a different prompt per lane, greedy    -> each must match its own -np 1 reference (no cross-slot contamination)
   3. the aggregate throughput (sum of predicted_per_second) and the per-step wall time
+  4. with --images: N concurrent /v1/chat/completions requests with an image each (test_images.py)
 The -np 1 references are taken once, from a -np 1 server started by this script.
 """
 from __future__ import annotations
@@ -131,6 +132,8 @@ def main():
     ap.add_argument("--tokens", type=int, default=128)
     ap.add_argument("--min-prefix", type=int, default=200, help="chars a lane must share with its -np 1 reference")
     ap.add_argument("--refresh-refs", action="store_true")
+    ap.add_argument("--images", default="", help="also N concurrent image requests per lane count, e.g. --images 4 "
+                    "or --images 2,8 (test_images.py: each lane must name what is in its image)")
     a = ap.parse_args()
     global MIN_PREFIX
     MIN_PREFIX = a.min_prefix
@@ -184,8 +187,21 @@ def main():
             if not ident:
                 print(f"   lane {i} ({PROMPTS[i][:28]!r}) diverges at char {n}: ...{outs2[i][max(0, n - 40):n + 40]!r}",
                       flush=True)
+    if a.images:  # concurrent image requests on the same server (vision input at -np > 1)
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_images
+        log = f"{a.pkg}/bench-logs/test_np{a.np}_server.log"
+        for N in [int(x) for x in a.images.split(",") if x]:
+            ok, tps, lines = test_images.image_lanes(a.port, N, 40, a.pkg)
+            errs = test_images.server_errors(log)
+            ok_all &= ok and errs == 0
+            for l in lines:
+                print("   " + l, flush=True)
+            print(f"N={N} images: {'OK' if ok and errs == 0 else 'FAIL'}  aggregate {tps:.2f} tok/s; "
+                  f"server graph errors: {errs}", flush=True)
     stop(p)
-    print(f"[{'PASS' if ok_all else 'FAIL'}] -np {a.np}, lanes {lanes}", flush=True)
+    print(f"[{'PASS' if ok_all else 'FAIL'}] -np {a.np}, lanes {lanes}{', images ' + a.images if a.images else ''}",
+          flush=True)
     sys.exit(0 if ok_all else 1)
 
 

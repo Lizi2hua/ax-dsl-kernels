@@ -81,7 +81,7 @@ sh bench.sh                                       # 性能复现 / benchmark
 | `kernels/` | NPU kernel + `manifest.json` |
 | `run.sh`，`chat_template.jinja` | 运行脚本与服务端对话模板 / run script and the server's chat template |
 | `bench.sh` 及 prompt | 单序列性能复现 / single-sequence benchmark |
-| `bench_np.sh`，`test_np.py`，`axmodel_io.py` | 多路并发基准与正确性测试；axmodel IO 表工具 / multi-lane benchmark and correctness test; the axmodel IO table tool |
+| `bench_np.sh`，`test_np.py`，`test_images.py`，`test-images/`，`axmodel_io.py` | 多路并发基准与文本/图片正确性测试；axmodel IO 表工具 / multi-lane benchmark and text/image correctness tests; the axmodel IO table tool |
 | `README_multibatch.md` | 多路并发的设计、kernel、结果与构建 / the multi-concurrency design, kernels, results and build |
 | `bench-logs/` | 多路测试记录与 `-np 1` 参考 / the multi-lane test log and its `-np 1` references |
 
@@ -111,7 +111,7 @@ sh bench.sh                                       # 性能复现 / benchmark
 
 ## 更新 / Changelog
 
-- 2026-12-16：新增 2–8 路并发解码（`NP=N sh run.sh -s`，N=8 聚合 70.9 tok/s），四个多 batch kernel（`decode.batch`、`mixed.step.t128`、`mixed.step`、`lm_head.verify8`）；`-np 1` 路径与输出不变 / 2–8 concurrent decoding lanes added (N=8: 70.9 tok/s aggregate) through four multi-batch kernels; the `-np 1` path and its output are unchanged.
+- 2026-12-16：新增 2–8 路并发解码（`NP=N sh run.sh -s`，N=8 聚合 70.9 tok/s），支持多路并发图片与图文混合输入（`test_images.py`）；四个多 batch kernel（`decode.batch`、`mixed.step.t128`、`mixed.step`、`lm_head.verify8`，默认混合步长按 `t128` 分块）；`-np 1` 路径与输出不变 / 2–8 concurrent decoding lanes added (N=8: 70.9 tok/s aggregate) with concurrent image and mixed text+image support (`test_images.py`); four multi-batch kernels (mixed-step defaults to `t128` chunking); the `-np 1` path and its output are unchanged.
 
 - 2026-11-11：服务端未指定模板时自动使用包内 `chat_template.jinja`（手动启动的服务不再让 agent 客户端收到 HTTP 500）；服务模式 presence penalty 默认改为 0 / the server uses the package's `chat_template.jinja` when no template is given (a hand-started server no longer answers agent clients with HTTP 500); the server's default presence penalty is now 0.
 - 2026-11-09：统一板端 bin；MTP 验证逻辑修复；贪心场景显式 `presence_penalty: 0`；perplexity 固定走全 logits / unified board bins; MTP verification fixes; explicit `presence_penalty: 0` in greedy scenes; perplexity keeps the full-logits head.

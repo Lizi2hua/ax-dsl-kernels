@@ -21,7 +21,8 @@ SwiGLU. `QWEN38_27B_MULTIBATCH_DEV_GUIDE.md` (in this directory) is the document
 | `bin/` | llama-server / completion / cli / mtmd-cli / bench / perplexity, built from `axera-dev` `557ac5b2a` + `llama_cpp_multibatch.patch` |
 | `run.sh` | `NP=<2..8>` for the multi-lane server; the shipped modes otherwise |
 | `bench.sh` | the shipped single-sequence benchmark (unchanged) |
-| `bench_np.sh`, `test_np.py` | multi-lane throughput / correctness |
+| `bench_np.sh`, `test_np.py` | multi-lane throughput / correctness (`--images N`: N concurrent requests with an image each) |
+| `test_images.py`, `test-images/` | the concurrent image check on its own (synthetic shapes / text; the package's `bus.jpg` when present) |
 | `axmodel_io.py` | an axmodel's IO table through the engine's own `AX_ENGINE_GetIOInfo` (the manifest's source: the SDK tool's `--skip-running` prints only a summary on this board's tool version) |
 
 Everything else (the GGUF, the mmproj, the other kernels, the prompts) is the shipped package's.
@@ -30,7 +31,7 @@ Everything else (the GGUF, the mmproj, the other kernels, the prompts) is the sh
 
 ```sh
 NP=8 sh run.sh -s 8080          # 8 lanes; CTX defaults to 65536 (8192 cells per lane)
-NP=2 sh run.sh -s               # 2 lanes, 32768 cells each
+NP=2 sh run.sh -s               # 2 lanes, 32768 cells each; image input works on every lane (OpenAI /v1/chat/completions)
 sh run.sh -s                    # the original -np 1 server (prompt cache, MTP=1 allowed)
 ```
 
@@ -82,6 +83,16 @@ sh build.sh <out dir>          # the four kernels (CRUN, tens of minutes each: r
 Then on the board: `LD_LIBRARY_PATH=/opt/lib python3 axmodel_io.py --update kernels/manifest.json
 decode.batch=kernels/<file> mixed.step.t128=... mixed.step=... lm_head.verify8=...`, and
 `md5sum *.axmodel > kernels.md5` in `kernels/` (after `board_io.fix`, which rewrites the axmodel).
+
+The builds are deterministic for the mixed-step pages (`mixed.step t128 / t256` come out byte-identical to the
+shipped ones from a clean checkout of this branch); `decode.batch` and `lm_head.verify8` differ from the shipped
+files by a few dozen bytes of embedded metadata only (same board tests). Two environment notes for a clean
+checkout: (1) `axnn`'s exporter asks git whether the `npu-codebase` checkout is dirty; when its `.git/lfs/tmp`
+is not writable for the building user (git-lfs's clean filter then fails and `Repo.is_dirty()` raises
+`GitCommandError`), disable the filter for the build process only:
+`GIT_CONFIG_PARAMETERS="'filter.lfs.clean=' 'filter.lfs.process=' 'filter.lfs.required=false' 'filter.lfs.smudge='" sh build.sh <out>`
+(2) a smoke check before the long compiles: `python3 -c "import sys; sys.path[:0]=['.','..']; from scripts.meta_27b
+import build_27b_256k_multislot_metadata as b; b(nb=1, max_slots=8, pages=16)"` builds one block's metadata.
 
 llama.cpp: `git apply llama_cpp_multibatch.patch` on `axera-dev` `557ac5b2a`, then the cross-compile of the
 shipped README (BSP from the board's `/opt`).
