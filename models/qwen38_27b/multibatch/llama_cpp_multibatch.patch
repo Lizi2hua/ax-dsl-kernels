@@ -1,0 +1,817 @@
+diff --git a/ggml/src/ggml-axera/core/manifest.cpp b/ggml/src/ggml-axera/core/manifest.cpp
+index a180769..c4ecf8a 100644
+--- a/ggml/src/ggml-axera/core/manifest.cpp
++++ b/ggml/src/ggml-axera/core/manifest.cpp
+@@ -659,6 +659,10 @@ void kernel::run(std::vector<AX_ENGINE_IO_BUFFER_T> & in, std::vector<AX_ENGINE_
+ static std::unique_ptr<kernel> load_kernel(const std::string & dir, const kernel_desc & d);
+ 
+ static bool is_lazy_role(const std::string & model_name, const std::string & role) {
++    if (model_name == "qwen38_27b") {
++        // the multi-concurrency kernels load only at -np > 1 (the -np 1 path never runs them)
++        return role == "decode.batch" || role == "mixed.step" || role == "mixed.step.t128" || role == "lm_head.verify8";
++    }
+     if (model_name != "qwen4_moe" && model_name != "qwen4_moe_text" &&
+         model_name != "qwen4exp" && model_name != "qwen4_exp" && model_name != "qwen4_exp_text") {
+         return false;
+diff --git a/ggml/src/ggml-axera/ggml-axera.cpp b/ggml/src/ggml-axera/ggml-axera.cpp
+index c35be15..284dc91 100644
+--- a/ggml/src/ggml-axera/ggml-axera.cpp
++++ b/ggml/src/ggml-axera/ggml-axera.cpp
+@@ -496,9 +496,20 @@ static uint32_t ggml_backend_axera_get_n_seq_max_limit() {
+     const axera::manifest * m = axera::kernels();
+     if (m && m->has("decode.batch")) {
+         const auto & ins = m->kernels.at("decode.batch").in;
++        // Qwen3.8-27B's slot-major state pool is [slots x 48 GDN layers] (Qwen3.6's is [slots x 30]): take the
++        // model's own GDN layer count from its prefill kernel
++        uint32_t gdn_layers = 30;
++        if (m->model == "qwen38_27b" && m->has("prefill")) {
++            for (const auto & d : m->kernels.at("prefill").in) {
++                if (d.name == "b0_attn_state_in" && !d.shape.empty() && d.shape[0] > 0) {
++                    gdn_layers = (uint32_t) d.shape[0];
++                    break;
++                }
++            }
++        }
+         for (const auto & d : ins) {
+             if (d.name == "b0_attn_state_in" && !d.shape.empty()) {
+-                return (uint32_t) (d.shape[0] / 30);
++                return (uint32_t) (d.shape[0] / gdn_layers);
+             }
+         }
+         for (const auto & d : ins) {
+diff --git a/ggml/src/ggml-axera/models/qwen38_27b/qwen38_27b.cpp b/ggml/src/ggml-axera/models/qwen38_27b/qwen38_27b.cpp
+index 95ef751..7335cd6 100644
+--- a/ggml/src/ggml-axera/models/qwen38_27b/qwen38_27b.cpp
++++ b/ggml/src/ggml-axera/models/qwen38_27b/qwen38_27b.cpp
+@@ -11,10 +11,16 @@
+ //            groups' layers for 4 rows per call, on the decode groups' packs, with the recurrent state after each row
+ //            (snapshots); a next batch that starts inside it (drafts rejected) continues from the snapshot there
+ //   mtp      roles mtp.t1 / mtp.prompt: the MTP block (blk.<L>.*, a draft context's graphs) on its own paged KV cache
++// With -np > 1 (compute_multi): the multi-concurrency path of the manifest's optional roles
++//   decode.batch    8 requests' one token each through one 4-layer body, the host looping block_index 0..15
++//   mixed.step.t128 / mixed.step   a ragged 128 / 256-row page of prefill chunks and 1-token decodes, 1-block calls
++//   lm_head.verify8 the 8-row fused head
++// The per-slot GDN state lives in slot-major pools [MAX_SLOTS x 48, ...] (SLOT_ST); a slot owns
++// kv_pages / n_seq_max consecutive pages of every per-block KV pool. At -np 1 nothing of this is loaded or run.
+ // The state is this adapter's (CMM pools in the prefill kernel's layouts, the decode group bound to each layer's part):
+ // the KV cache paged [16][64 pages][K, V][256][4 x 256] bf16, the delta-net states [48][48][128][128] f32 and conv
+ // states q / k [48][3][2048], v [48][3][6144] bf16 (value heads in HF order); after a verification the current state of
+-// a delta-net layer is a snapshot's row (where[]). One sequence. Weights only from the GGUF.
++// a delta-net layer is a snapshot's row (where[]). Weights only from the GGUF.
+ 
+ #include "../model.h"
+ #include "../../core/seqstate.h"
+@@ -78,6 +84,48 @@ class qwen38_27b final : public model, public seq_model, gdn_state {
+     gdn_mtp_env mtp_env();
+     void      prefill(int64_t c0, int n, const ggml_bf16_t * x, const int32_t * p4, std::vector<float> & h, int out0,
+                       seq_snap * snap);
++
++    // ---- -np > 1: the multi-concurrency path (roles decode.batch, mixed.step.t128 / mixed.step, lm_head.verify8) ----
++    // one mixed-step page variant (128 or 256 rows) and its bound IO
++    struct mstep_t {
++        npu_call             c;      // the kernel and its bound IO
++        int                  rows = 0, cap = 0;
++        bool                 is_1blk = false;
++        axera_cmm            X, OUT, PIDS, QO, REQ, SLOTS, INDPTR, VLEN, LOC, BLK;
++        const axera_cmm *    out_buf = nullptr;  // OUT (the page's output rows)
++    };
++    // one request of a mixed-step page: its slot, its first cell, its first batch row, its row count
++    struct mstep_req {
++        int     slot;
++        int64_t c0;
++        int     r0;
++        int     len;
++    };
++    // a batch's run of consecutive rows of one sequence
++    struct slot_run {
++        int     slot, r0, len;
++        int64_t c0;
++    };
++    npu_call                bdec;           // role decode.batch
++    axera_cmm               BX, BOUT, BPOS, BREQ, BSLOTS, BINDPTR, BINDICES, BVLEN, BCLOC, BBLK;
++    std::vector<mstep_t>    msteps;         // mixed.step.t128, then mixed.step
++    axera_cmm               SLOT_ST[4];     // slot-major state / q / k / v pools (zeroed at init)
++    std::vector<int64_t>    slot_cell;      // each slot's next cell (-1: the slot holds no sequence)
++    int                     bdec_rows = 0, bdec_max_slots = 0, bdec_is_1blk = 0;
++    int                     ng = 0, na = 0;  // delta-net layers / attention layers (of all L)
++
++    void         init_multislot();
++    ggml_status  compute_multi(ggml_cgraph * g, const ggml_tensor * x0, const ggml_tensor * inp_pos,
++                               ggml_tensor * logits, int T);
++    void         slot_zero(const std::vector<int> & slots);
++    void         slot_copy_state(int slot, bool to_single);
++    void         batch_decode_chunk(int n, const int * slots, const int64_t * cells, int64_t pages_per_slot,
++                                    const float * xf, size_t xf_nb1, const int32_t * p4, float * h_out, bool write_h);
++    void         mixed_step_chunk(mstep_t & ms, const std::vector<mstep_req> & reqs, int64_t pages_per_slot,
++                                  const float * xf, size_t xf_nb1, const int32_t * p4, const std::vector<int> & out_rows,
++                                  float * h_out);
++
++    AX_ENGINE_IO_BUFFER_T kv_io(int block, size_t bytes) const;
+ };
+ 
+ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml_tensor * rope_node, int L_, int H_) {
+@@ -85,7 +133,8 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
+     H = H_;
+     GGML_ASSERT(L % 4 == 0);
+     ord.assign(L, 0);
+-    int ng = 0, na = 0;
++    ng = 0;
++    na = 0;
+     for (int il = 0; il < L; ++il) {
+         const bool g = t.count("blk." + std::to_string(il) + ".ssm_a") > 0;
+         if (g != (il % 4 != 3)) {
+@@ -270,6 +319,9 @@ void qwen38_27b::init(const std::map<std::string, ggml_tensor *> & t, const ggml
+     // variable still opts into a longer chain.
+     seq_config cfg = seq_config_env(1, env_int("GGML_AXERA_VERIFY_CHAIN", ver_rows));
+     seq = std::make_unique<seqstate>(*this, cfg);
++    if (man.has("decode.batch") && axera_n_seq_max() > 1) {
++        init_multislot();
++    }
+     size_t bb = 0;
+     for (const auto & [n, b] : banks) {
+         bb += b->size;
+@@ -409,6 +461,9 @@ ggml_status qwen38_27b::compute(ggml_cgraph * g) {
+         init(t, rope_node, L_, H_);
+         bound = w0->data;
+     }
++    if (axera_n_seq_max() > 1 && bdec.k) {  // -np > 1 and the manifest has decode.batch (init_multislot ran)
++        return compute_multi(g, x0, inp_pos, logits, T);
++    }
+     axera_timer tm_all(T > 1 ? "graph (prompt)" : "graph (decode)");
+     int64_t     c0 = 0;
+     if (feed(names, man.context, x0, inp_pos, rope_node, T, "qwen38_27b", c0) != GGML_STATUS_SUCCESS) {
+@@ -445,6 +500,593 @@ std::shared_ptr<model> make_qwen38_27b(const manifest & m) {
+     return std::make_shared<qwen38_27b>(m);
+ }
+ 
++//
++// -np > 1: the multi-concurrency path
++//
++
++// a per-block KV pool as the kernels' one paged_kv_cache IO: the declared size is the kernel's (the whole context's
++// pages, as the shipped prefill binds its b3_kv<block>), the pool holds llama.cpp's -c pages (kv_alloc) and the
++// kernels touch only the pages their index tables name
++AX_ENGINE_IO_BUFFER_T qwen38_27b::kv_io(int block, size_t bytes) const {
++    const axera_cmm & c = KVC[(size_t) block];
++    GGML_ASSERT(c && c->size >= kv_alloc);
++    return axera_io(c.get(), c->vir, (uint32_t) bytes);
++}
++
++// the optional roles' pools and calls (decode.batch, mixed.step.t128 / mixed.step): the slot-major state pools
++// [MAX_SLOTS x 48] (the state pool is 1.2 GiB: MAX_SLOTS = 8, one IO of the runtime is at most 2 GiB), the batch
++// decode's IO, and the two mixed-step variants. The weights bind to the prefill kernel's banks (no extra memory).
++void qwen38_27b::init_multislot() {
++    const kernel & bk = man.get("decode.batch");
++    GGML_LOG_INFO("axera qwen38_27b: init_multislot (%u banks)\n", (unsigned) banks.size());
++    bdec_rows      = (int) (bk.out_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
++    bdec_max_slots = (int) (bk.in_bytes("b0_attn_state_in") / ((size_t) ng * st_b));
++    bdec_is_1blk   = bk.find_input("block_index") >= 0;
++    GGML_ASSERT(bdec_rows == 8 && bdec_max_slots > 0);
++    for (int k = 0; k < 4; ++k) {  // slot-major state / q / k / v pools, zeroed
++        const size_t bytes = (size_t) bdec_max_slots * (size_t) ng * part(k);
++        SLOT_ST[k] = axera_cmm_alloc(bytes);
++        memset(SLOT_ST[k]->vir, 0, SLOT_ST[k]->size);
++        SLOT_ST[k]->flush();
++    }
++    BX       = axera_cmm_alloc(bk.out_bytes("x"));
++    BOUT     = axera_cmm_alloc((size_t) bdec_rows * H * sizeof(ggml_bf16_t));
++    BPOS     = axera_cmm_alloc(bk.in_bytes("position_ids"));
++    BREQ     = axera_cmm_alloc(bk.in_bytes("request_count"));
++    BSLOTS   = axera_cmm_alloc(bk.in_bytes("mamba_slots"));
++    BINDPTR  = axera_cmm_alloc(bk.in_bytes("indptr"));
++    BINDICES = axera_cmm_alloc(bk.in_bytes("indices"));
++    BVLEN    = axera_cmm_alloc(bk.in_bytes("valid_kv_len"));
++    BCLOC    = axera_cmm_alloc(bk.in_bytes("cache_location"));
++    BBLK     = axera_cmm_alloc(bk.in_bytes("block_index"));
++    bdec.k   = &bk;
++    // b0_attn_*_state_in -> SLOT_ST[k]; paged_kv_cache (rebound per block) -> KVC[0]; the rest -> the prefill's banks
++    auto state_kind = [](const std::string & n) -> int {
++        const size_t p = n.find("_attn_");
++        if (p == std::string::npos || n.compare(n.size() - 3, 3, "_in") != 0) {
++            return -1;
++        }
++        const std::string f = n.substr(p + 6, n.size() - p - 6 - 3);
++        return f == "state" ? 0 : f == "q_conv_state" ? 1 : f == "k_conv_state" ? 2 : f == "v_conv_state" ? 3 : -1;
++    };
++    for (const auto & d : bk.desc->in) {
++        const std::string & n = d.name;
++        const int           st = state_kind(n);
++        if (st >= 0) {
++            bdec.in.push_back(axera_io(SLOT_ST[st], d.bytes));
++        } else if (n == "paged_kv_cache") {
++            bdec.in.push_back(kv_io(0, d.bytes));  // rebound per block below
++        } else {
++            // x holds the input rows and is overwritten (an output too); output is the layer bodies' ping-pong
++            // workspace [B, H], declared as an input of the kernel
++            const axera_cmm * b = n == "x" ? &BX : n == "output" ? &BOUT : n == "position_ids" ? &BPOS :
++                                  n == "request_count" ? &BREQ : n == "mamba_slots" ? &BSLOTS : n == "indptr" ? &BINDPTR :
++                                  n == "indices" ? &BINDICES : n == "valid_kv_len" ? &BVLEN : n == "cache_location" ? &BCLOC :
++                                  n == "block_index" ? &BBLK : nullptr;
++            if (!b) {
++                auto it = banks.find(n);  // a weight bank of the prefill kernel
++                if (it == banks.end()) {
++                    GGML_ABORT("axera qwen38_27b: decode.batch: no prefill bank named %s\n", n.c_str());
++                }
++                b = &it->second;
++            }
++            bdec.in.push_back(axera_io(*b, d.bytes));
++        }
++    }
++    for (const auto & d : bk.desc->out) {  // the kernel's one output is x (the batch's output rows)
++        bdec.out.push_back(axera_io(d.name == "output" ? BOUT : BX, d.bytes));
++    }
++    slot_cell.assign((size_t) bdec_max_slots, -1);  // no slot holds a sequence yet
++    for (const char * role : { "mixed.step.t128", "mixed.step" }) {
++        if (!man.has(role)) {
++            continue;
++        }
++        const kernel & mk = man.get(role);
++        msteps.emplace_back();
++        mstep_t & ms = msteps.back();
++        ms.c.k      = &mk;
++        ms.rows     = (int) (mk.in_bytes("x") / ((size_t) H * sizeof(ggml_bf16_t)));
++        ms.cap      = (int) (mk.in_bytes("mamba_slots") / sizeof(int32_t));
++        ms.is_1blk  = mk.find_input("block_index") >= 0;
++        ms.X        = axera_cmm_alloc(mk.in_bytes("x"));
++        ms.OUT      = axera_cmm_alloc(mk.out_bytes("output"));
++        ms.PIDS     = axera_cmm_alloc(mk.in_bytes("position_ids"));
++        ms.QO       = axera_cmm_alloc(mk.in_bytes("qo_indptr"));
++        ms.REQ      = axera_cmm_alloc(mk.in_bytes("request_count"));
++        ms.SLOTS    = axera_cmm_alloc(mk.in_bytes("mamba_slots"));
++        ms.INDPTR   = axera_cmm_alloc(mk.in_bytes("indptr"));
++        ms.VLEN     = axera_cmm_alloc(mk.in_bytes("valid_kv_len"));
++        ms.LOC      = axera_cmm_alloc(mk.in_bytes("cache_location"));
++        ms.BLK      = axera_cmm_alloc(mk.in_bytes("block_index"));
++        ms.out_buf  = &ms.OUT;
++        GGML_ASSERT(ms.is_1blk && ms.cap <= 16);
++        for (const auto & d : mk.desc->in) {
++            const std::string & n = d.name;
++            const int           st = state_kind(n);
++            if (st >= 0) {
++                ms.c.in.push_back(axera_io(SLOT_ST[st], d.bytes));
++            } else if (n == "paged_kv_cache") {
++                ms.c.in.push_back(kv_io(0, d.bytes));  // rebound per block
++            } else {
++                // x is the page's input, output the layer bodies' workspace (read by the MLP after each sublayer
++                // wrote it): both are inputs of the kernel; output is its output too
++                const axera_cmm * b = n == "x" ? &ms.X : n == "output" ? &ms.OUT : n == "position_ids" ? &ms.PIDS :
++                                      n == "qo_indptr" ? &ms.QO : n == "request_count" ? &ms.REQ :
++                                      n == "mamba_slots" ? &ms.SLOTS : n == "indptr" ? &ms.INDPTR :
++                                      n == "indices" ? &BINDICES : n == "valid_kv_len" ? &ms.VLEN :
++                                      n == "cache_location" ? &ms.LOC : n == "block_index" ? &ms.BLK : nullptr;
++                if (!b) {
++                    auto it = banks.find(n);
++                    if (it == banks.end()) {
++                        GGML_ABORT("axera qwen38_27b: %s: no prefill bank named %s\n", role, n.c_str());
++                    }
++                    b = &it->second;
++                }
++                ms.c.in.push_back(axera_io(*b, d.bytes));
++            }
++        }
++        for (const auto & d : mk.desc->out) {
++            ms.c.out.push_back(axera_io(d.name == "output" ? ms.OUT : ms.X, d.bytes));
++        }
++    }
++    GGML_LOG_INFO("axera qwen38_27b: multi-slot batch decode rows=%d max_slots=%d, %d mixed-step variants (slot state %.2f GiB)\n",
++                  bdec_rows, bdec_max_slots, (int) msteps.size(),
++                  (double) (SLOT_ST[0]->size + SLOT_ST[1]->size + SLOT_ST[2]->size + SLOT_ST[3]->size) / 1073741824.0);
++}
++
++// a new sequence (a batch starting at cell 0) gets its slot's state / conv rows zeroed
++void qwen38_27b::slot_zero(const std::vector<int> & slots) {
++    axera_timer tz("slot zero");
++    const int  nc = 8;  // the 151 MB state pool in 4 KiB-aligned chunks
++    for (const int slot : slots) {
++        const size_t st_bytes = (size_t) ng * st_b;
++        const size_t ch       = ((st_bytes + nc - 1) / nc + 4095) & ~size_t(4095);
++        axera_host_pool().run((int64_t) nc, [&](int64_t sub) {
++            const size_t off = (size_t) sub * ch;
++            if (off < st_bytes) {
++                memset((char *) SLOT_ST[0]->vir + (size_t) slot * st_bytes + off, 0, std::min(ch, st_bytes - off));
++            }
++        });
++        for (int k = 1; k < 4; ++k) {
++            const size_t bytes = (size_t) ng * part(k);
++            memset((char *) SLOT_ST[k]->vir + (size_t) slot * bytes, 0, bytes);
++        }
++        for (int k = 0; k < 4; ++k) {
++            const size_t bytes = (size_t) ng * part(k);
++            SLOT_ST[k]->flush((char *) SLOT_ST[k]->vir + (size_t) slot * bytes, bytes);
++        }
++    }
++}
++
++// a slot's 48 layers of all four pools to / from the adapter's original single-sequence pools (ST, CQ, CK, CV of the
++// gdn_state base): it brackets the one path that still runs a shipped whole-model kernel for a multi-slot sequence
++// (a single long prompt, see compute_multi)
++void qwen38_27b::slot_copy_state(int slot, bool to_single) {
++    axera_timer tm(to_single ? "slot state (to single)" : "slot state (from single)");
++    for (int k = 0; k < 4; ++k) {
++        const axera_cmm & src = to_single ? SLOT_ST[k] : pool(k);   // the single-sequence pools: the whole pool
++        const axera_cmm & dst = to_single ? pool(k) : SLOT_ST[k];   // the slot pools: this slot's part
++        const size_t     bytes = (size_t) ng * part(k);
++        char *           s = (char *) src->vir + (to_single ? (size_t) slot * bytes : 0);
++        char *           d = (char *) dst->vir + (to_single ? 0 : (size_t) slot * bytes);
++        src->invalidate(s, bytes);
++        memcpy(d, s, bytes);
++        dst->flush(d, bytes);
++    }
++    state_zero = false;
++    cur_set    = -1;
++    bind_state();
++}
++
++// one decode step for n <= 8 requests: their rows xb [n][H] bf16 through the 16 block calls of decode.batch
++// one decode step for n <= 8 requests: their rows through the 16 block calls of decode.batch
++void qwen38_27b::batch_decode_chunk(int n, const int * slots, const int64_t * cells, int64_t pages_per_slot,
++                                    const float * xf, size_t xf_nb1, const int32_t * p4, float * h_out, bool write_h) {
++    std::vector<ggml_bf16_t> xb((size_t) std::max(n, 1) * H);
++    axera_host_pool().run(std::max(n, 1), [&](int64_t r) {
++        ggml_fp32_to_bf16_row((const float *) ((const char *) xf + (size_t) r * xf_nb1), xb.data() + (size_t) r * H, H);
++    });
++    auto * bx = (ggml_bf16_t *) BX->vir;  // the rows, padding rows zero
++    if (n > 0) {
++        memcpy(bx, xb.data(), (size_t) n * H * sizeof(ggml_bf16_t));
++    }
++    if (n < bdec_rows) {
++        memset(bx + (size_t) n * H, 0, (size_t) (bdec_rows - n) * H * sizeof(ggml_bf16_t));
++    }
++    BX->flush(BX->vir, (size_t) bdec_rows * H * sizeof(ggml_bf16_t));
++    auto * bp = (int32_t *) BPOS->vir;  // position_ids [3][8]
++    memset(bp, 0, (size_t) 3 * bdec_rows * sizeof(int32_t));
++    for (int r = 0; r < n; ++r) {
++        for (int a = 0; a < 3; ++a) {
++            bp[(size_t) a * bdec_rows + r] = p4[(size_t) r * 4 + a];
++        }
++    }
++    BPOS->flush(BPOS->vir, (size_t) 3 * bdec_rows * sizeof(int32_t));
++    *(int32_t *) BREQ->vir = n;
++    BREQ->flush(BREQ->vir, sizeof(int32_t));
++    auto * bsl = (int32_t *) BSLOTS->vir;
++    auto * bip = (int32_t *) BINDPTR->vir;
++    auto * bid = (int32_t *) BINDICES->vir;
++    auto * bvl = (int32_t *) BVLEN->vir;
++    auto * bcl = (int32_t *) BCLOC->vir;
++    int32_t cur = 0;
++    bip[0]      = 0;
++    for (int r = 0; r < bdec_rows; ++r) {
++        if (r < n) {
++            const int64_t pbase = (int64_t) slots[r] * pages_per_slot;
++            const int64_t c     = cells[r];
++            const int64_t pages = (c + PG - 1) / PG;
++            bsl[r]              = slots[r];
++            for (int64_t p = 0; p < pages; ++p) {  // the request's history pages
++                bid[cur++] = (int32_t) (pbase + p);
++            }
++            bip[r + 1]     = cur;
++            bvl[r]         = (int32_t) c;  // valid_kv_len: the cells of history before this batch's row
++            bcl[r * 2 + 0] = (int32_t) (pbase + c / PG);
++            bcl[r * 2 + 1] = (int32_t) (c % PG);
++        } else {  // padding rows: untouched slots
++            bsl[r]         = 0;
++            bip[r + 1]     = cur;
++            bvl[r]         = 0;
++            bcl[r * 2 + 0] = 0;
++            bcl[r * 2 + 1] = 0;
++        }
++    }
++    BSLOTS->flush(BSLOTS->vir, (size_t) bdec_rows * sizeof(int32_t));
++    BINDPTR->flush(BINDPTR->vir, (size_t) (bdec_rows + 1) * sizeof(int32_t));
++    if (cur > 0) {
++        BINDICES->flush(BINDICES->vir, (size_t) cur * sizeof(int32_t));
++    }
++    BVLEN->flush(BVLEN->vir, (size_t) bdec_rows * sizeof(int32_t));
++    BCLOC->flush(BCLOC->vir, (size_t) bdec_rows * 2 * sizeof(int32_t));
++    if (bdec_is_1blk) {
++        const int    kv_i = bdec.k->find_input("paged_kv_cache");
++        const size_t kv_b = bdec.k->in_bytes("paged_kv_cache");
++        for (int b = 0; b < na; ++b) {  // one attention layer per block: 16 calls, one per block
++            *(int32_t *) BBLK->vir = b;
++            BBLK->flush();
++            bdec.in[kv_i] = kv_io(b, kv_b);
++            bdec.k->run(bdec.in, bdec.out, "batch decode (1blk)");
++        }
++    } else {
++        bdec.k->run(bdec.in, bdec.out, "batch decode");
++    }
++    for (int r = 0; r < n; ++r) {
++        slot_cell[(size_t) slots[r]] = cells[r] + 1;  // the slot's next cell
++    }
++    if (write_h) {
++        BX->invalidate(BX->vir, (size_t) n * H * sizeof(ggml_bf16_t));
++        const auto * ob = (const ggml_bf16_t *) BX->vir;
++        for (int r = 0; r < n; ++r) {
++            ggml_bf16_to_fp32_row(ob + (size_t) r * H, h_out + (size_t) r * H, H);
++        }
++    }
++}
++
++// one ragged page: each request's rows packed consecutively, its history pages and per-row cache locations
++void qwen38_27b::mixed_step_chunk(mstep_t & ms, const std::vector<mstep_req> & reqs, int64_t pages_per_slot,
++                                  const float * xf, size_t xf_nb1, const int32_t * p4, const std::vector<int> & out_rows,
++                                  float * h_out) {
++    const int n_req = (int) reqs.size();
++    const int rows  = ms.rows;
++    const int axes  = (int) (ms.c.k->in_bytes("position_ids") / ((size_t) rows * sizeof(int32_t)));
++    auto *    mx    = (ggml_bf16_t *) ms.X->vir;
++    auto *    pid   = (int32_t *) ms.PIDS->vir;
++    auto *    qo    = (int32_t *) ms.QO->vir;
++    auto *    msl   = (int32_t *) ms.SLOTS->vir;
++    auto *    ip    = (int32_t *) ms.INDPTR->vir;
++    auto *    idx   = (int32_t *) BINDICES->vir;
++    auto *    vlen  = (int32_t *) ms.VLEN->vir;
++    auto *    loc   = (int32_t *) ms.LOC->vir;
++    {
++        std::vector<int> zs;  // a request starting at cell 0 begins a new sequence
++        for (const auto & rq : reqs) {
++            if (rq.c0 == 0) {
++                zs.push_back(rq.slot);
++            }
++        }
++        if (!zs.empty()) {
++            slot_zero(zs);
++        }
++    }
++    int row_cursor = 0, page_cursor = 0;
++    qo[0]          = 0;
++    ip[0]          = 0;
++    int32_t row_begs[16];
++    for (int i = 0; i < n_req; ++i) {
++        const auto & rq = reqs[(size_t) i];
++        msl[i]          = rq.slot;
++        vlen[i]         = (int32_t) rq.c0;  // history = everything before c0
++        row_begs[i]     = row_cursor;
++        const int64_t pbase = (int64_t) rq.slot * pages_per_slot;
++        const int     np    = (int) ((rq.c0 + PG - 1) / PG);
++        for (int p = 0; p < np; ++p) {
++            idx[page_cursor++] = (int32_t) (pbase + p);
++        }
++        ip[i + 1] = page_cursor;
++        for (int r = 0; r < rq.len; ++r) {  // the request's rows, packed consecutively
++            const int     gr = rq.r0 + r;
++            const int     lr = row_cursor + r;
++            const int64_t c  = rq.c0 + r;
++            ggml_fp32_to_bf16_row((const float *) ((const char *) xf + (size_t) gr * xf_nb1), mx + (size_t) lr * H, H);
++            for (int a = 0; a < axes; ++a) {
++                pid[(size_t) a * rows + lr] = p4[(size_t) gr * 4 + std::min(a, 3)];
++            }
++            loc[2 * lr]     = (int32_t) (pbase + c / PG);
++            loc[2 * lr + 1] = (int32_t) (c % PG);
++        }
++        row_cursor += rq.len;
++        qo[i + 1]  = row_cursor;
++    }
++    for (int i = n_req; i < ms.cap; ++i) {  // padding requests: no rows, no pages
++        msl[i]     = 0;
++        vlen[i]    = 0;
++        qo[i + 1]  = row_cursor;
++        ip[i + 1]  = page_cursor;
++    }
++    if (row_cursor < rows) {  // the padding rows' x / positions / cache_location zeroed
++        memset(mx + (size_t) row_cursor * H, 0, (size_t) (rows - row_cursor) * H * sizeof(ggml_bf16_t));
++        for (int a = 0; a < axes; ++a) {
++            memset(pid + (size_t) a * rows + row_cursor, 0, (size_t) (rows - row_cursor) * sizeof(int32_t));
++        }
++        memset(loc + 2 * row_cursor, 0, (size_t) (rows - row_cursor) * 2 * sizeof(int32_t));
++    }
++    *(int32_t *) ms.REQ->vir = n_req;
++    for (const axera_cmm * b : { &ms.X, &ms.PIDS, &ms.QO, &ms.REQ, &ms.SLOTS, &ms.INDPTR, &ms.VLEN, &ms.LOC }) {
++        (*b)->flush();
++    }
++    if (page_cursor > 0) {
++        BINDICES->flush(BINDICES->vir, (size_t) page_cursor * sizeof(int32_t));
++    }
++    {
++        const char * tag = rows == 128 ? "layers (mixed step t128)" : "layers (mixed step)";
++        axera_timer tm(tag);
++        if (ms.is_1blk) {
++            const int    kv_i = ms.c.k->find_input("paged_kv_cache");
++            const size_t kv_b = ms.c.k->in_bytes("paged_kv_cache");
++            for (int b = 0; b < na; ++b) {  // one call per block
++                *(int32_t *) ms.BLK->vir = b;
++                ms.BLK->flush();
++                ms.c.in[kv_i] = kv_io(b, kv_b);
++                ms.c.k->run(ms.c.in, ms.c.out, tag);
++            }
++        } else {
++            ms.c.k->run(ms.c.in, ms.c.out, tag);
++        }
++    }
++    ms.OUT->invalidate(ms.OUT->vir, (size_t) row_cursor * H * sizeof(ggml_bf16_t));
++    const auto * ob = (const ggml_bf16_t *) ms.OUT->vir;
++    for (int i = 0; i < n_req; ++i) {
++        const auto & rq = reqs[(size_t) i];
++        for (size_t oi = 0; oi < out_rows.size(); ++oi) {
++            if (out_rows[oi] >= rq.r0 && out_rows[oi] < rq.r0 + rq.len) {
++                const int lr = row_begs[i] + (out_rows[oi] - rq.r0);
++                ggml_bf16_to_fp32_row(ob + (size_t) lr * H, h_out + oi * H, H);
++            }
++        }
++        slot_cell[(size_t) rq.slot] = rq.c0 + rq.len;
++    }
++}
++
++// a graph batch of -np > 1: its rows (one sequence each) through the batch decode, the mixed step or the shipped
++// prefill (a single long prompt), then the head
++ggml_status qwen38_27b::compute_multi(ggml_cgraph * g, const ggml_tensor * x0, const ggml_tensor * inp_pos,
++                                      ggml_tensor * logits, int T) {
++    GGML_LOG_INFO("axera qwen38_27b: compute_multi T=%d np=%u\n", T, (unsigned) axera_n_seq_max());
++    const ggml_tensor * k_idxs = names.find("attn_inp_k_idxs");
++    const ggml_tensor * kqm    = names.find("attn_inp_kq_mask");
++    if (!k_idxs || !kqm) {
++        GGML_LOG_ERROR("axera qwen38_27b: a multi-sequence graph without its KV view (k_idxs %d, kq_mask %d)\n",
++                       !!k_idxs, !!kqm);
++        return GGML_STATUS_FAILED;
++    }
++    // --kv-unified: every token's cell is its position (axera_n_ctx_seq strides the slots' page ranges)
++    const int64_t   ctx_seq = (int64_t) axera_n_ctx_seq();
++    const kv_view   kv(k_idxs, kqm, ctx_seq > 0 ? ctx_seq : man.context, PG);
++    const int64_t   pages_per_slot = kv_pages / (int64_t) axera_n_seq_max();  // a slot's page range
++    const int32_t * sids           = axera_ubatch_seq_ids(T);
++    auto            slot_of = [&](int t) -> int { return sids ? (int) sids[t] : (int) kv.stream_of(t); };
++    auto            cell_of = [&](int t) -> int64_t { return ctx_seq > 0 ? (int64_t) ((const int32_t *) inp_pos->data)[t] : kv.cell_of(t); };
++    // 1. the rows -> runs: a run is one sequence's rows with consecutive cells
++    std::vector<slot_run> runs;
++    for (int i = 0; i < T;) {
++        const int     sl = slot_of(i);
++        const int64_t ci = cell_of(i);
++        int           j  = i + 1;
++        while (j < T && slot_of(j) == sl && cell_of(j) == ci + (j - i)) {
++            ++j;
++        }
++        runs.push_back({ sl, i, j - i, ci });
++        i = j;
++    }
++    // a run that does not continue where its slot left off makes the caller rewind from a saved state
++    // 2. every run must continue where its slot left off (else the caller rewinds from a saved state)
++    for (const auto & run : runs) {
++        if (run.c0 > 0) {
++            const bool ok = slot_cell[(size_t) run.slot] == run.c0;
++            if (!ok) {
++                last_seq_status = (int) SEQ_MISS;
++                return GGML_STATUS_FAILED;
++            }
++        }
++    }
++    last_seq_status = 0;
++    // the batch's rows as bf16 (mixed_step_chunk and batch_decode_chunk read them f32 -> bf16 themselves)
++    std::vector<int32_t> p4((size_t) T * 4);
++    llm_positions(inp_pos, T, p4);
++    const float *   xf     = (const float *) x0->data;
++    const size_t    xf_nb1 = (size_t) x0->nb[1];
++    // the output rows the graph wants the logits of
++    const int       n_out  = (int) std::min<int64_t>(T, logits->ne[1]);
++    std::vector<int> out_rows;
++    llm_out_rows(g, names, n_out, T, out_rows);
++    std::vector<float> h((size_t) n_out * H);
++    const std::vector<slot_run> & rest = runs;
++    bool all_single_tok = true;
++    for (const auto & run : rest) {
++        if (run.len != 1) {
++            all_single_tok = false;
++        }
++    }
++    GGML_LOG_INFO("axera qwen38_27b: multi: %zu runs (first: slot %d c0 %lld len %d), n_out %d, all_single %d\n",
++                  runs.size(), runs[0].slot, (long long) runs[0].c0, runs[0].len, n_out, (int) all_single_tok);
++    const axera_cmm * direct = nullptr;  // a bf16 output buffer the head can read directly
++    if (all_single_tok) {  // 4. 1-token runs: decode.batch in groups of 8
++        std::vector<int> zs;
++        for (const auto & run : rest) {
++            if (run.c0 == 0) {
++                zs.push_back(run.slot);
++            }
++        }
++        if (!zs.empty()) {
++            slot_zero(zs);
++        }
++        const bool direct_bdec = n_out == T && (T == 1 || (T <= 4 && head.combined4_has(4)) ||
++                                                               (T == bdec_rows && head.combined4_has(bdec_rows)));
++        std::vector<float> hall(direct_bdec ? 0 : (size_t) T * H);
++        for (int r0 = 0; r0 < T; r0 += bdec_rows) {
++            const int n = std::min(bdec_rows, T - r0);
++            int       sl[16];
++            int64_t   cl[16];
++            for (int r = 0; r < n; ++r) {
++                sl[r] = rest[(size_t) (r0 + r)].slot;
++                cl[r] = rest[(size_t) (r0 + r)].c0;
++            }
++            GGML_LOG_INFO("axera qwen38_27b: multi: batch_decode_chunk n=%d (direct %d)\n", n, (int) direct_bdec);
++            batch_decode_chunk(n, sl, cl, pages_per_slot,
++                               (const float *) ((const char *) xf + (size_t) r0 * xf_nb1), xf_nb1,
++                               p4.data() + (size_t) r0 * 4, direct_bdec ? nullptr : hall.data() + (size_t) r0 * H, !direct_bdec);
++        }
++        if (direct_bdec) {
++            direct = &BX;
++        } else {
++            for (int i = 0; i < n_out; ++i) {
++                memcpy(h.data() + (size_t) i * H, hall.data() + (size_t) out_rows[i] * H, H * sizeof(float));
++            }
++        }
++    } else {  // 5. mixed: prefill chunks and 1-token decodes packed into mixed.step pages
++        const int max_ms = msteps.empty() ? 0 : msteps.back().rows;
++        if (max_ms > 0) {
++            std::vector<int> done(rest.size(), 0);
++            while (true) {
++                int rem_tot = 0;
++                for (size_t i = 0; i < rest.size(); ++i) {
++                    rem_tot += rest[i].len - done[i];
++                }
++                if (rem_tot <= 0) {
++                    break;
++                }
++                mstep_t * ms = &msteps.back();
++                for (auto & cand : msteps) {
++                    if (cand.rows >= rem_tot) {
++                        ms = &cand;
++                        break;
++                    }
++                }
++                std::vector<mstep_req> chunk;
++                int                    tot = 0;
++                for (size_t i = 0; i < rest.size() && (int) chunk.size() < ms->cap && tot < ms->rows; ++i) {
++                    const int rem = rest[i].len - done[i];
++                    if (rem <= 0) {
++                        continue;
++                    }
++                    const int take = std::min(rem, ms->rows - tot);
++                    chunk.push_back({ rest[i].slot, rest[i].c0 + done[i], rest[i].r0 + done[i], take });
++                    done[i] += take;
++                    tot     += take;
++                }
++                mixed_step_chunk(*ms, chunk, pages_per_slot, xf, xf_nb1, p4.data(), out_rows, h.data());
++            }
++        } else {  // no mixed.step kernel: one long prompt through the shipped prefill, the slot's page range
++            for (const auto & run : rest) {
++                int     off = 0;
++                int64_t c   = run.c0;
++                if (c % PG != 0) {  // step to the page start token by token
++                    const int step = std::min(run.len, PG - (int) (c % PG));
++                    for (int k = 0; k < step; ++k) {
++                        const int gr = run.r0 + k;
++                        std::vector<float> tmp(H);
++                        batch_decode_chunk(1, &run.slot, &c, pages_per_slot,
++                                           (const float *) ((const char *) xf + (size_t) gr * xf_nb1), xf_nb1,
++                                           p4.data() + (size_t) gr * 4, tmp.data(), true);
++                        for (int i = 0; i < n_out; ++i) {
++                            if (out_rows[i] == gr) {
++                                memcpy(h.data() + (size_t) i * H, tmp.data(), H * sizeof(float));
++                            }
++                        }
++                        ++c;
++                    }
++                    off += step;
++                }
++                if (off < run.len) {
++                    const int rem = run.len - off;
++                    const int gr0 = run.r0 + off;
++                    if (c == 0) {
++                        state_load(nullptr);  // the single-sequence pools start from zero
++                    } else {
++                        slot_copy_state(run.slot, true);
++                    }
++                    std::vector<int> out_idx;
++                    for (int i = 0; i < n_out; ++i) {
++                        if (out_rows[i] >= gr0 && out_rows[i] < gr0 + rem) {
++                            out_idx.push_back(i);
++                        }
++                    }
++                    // the prefill kernel reads bf16 rows: this batch's, converted once
++                    std::vector<ggml_bf16_t> rows((size_t) rem * H);
++                    axera_host_pool().run(rem, [&](int64_t r) {
++                        ggml_fp32_to_bf16_row((const float *) ((const char *) xf + (size_t) (gr0 + r) * xf_nb1),
++                                               rows.data() + (size_t) r * H, H);
++                    });
++                    // prefill_pages writes every one of the run's rows into h (from out0 on): room for all of them
++                    std::vector<float> run_h((size_t) rem * H);
++                    {
++                        gdn_prefill_opts o;
++                        o.pos_pad   = 1;
++                        o.seed_out0 = true;
++                        o.page_base = (int64_t) run.slot * pages_per_slot;  // the slot's page range
++                        prefill_pages(c, rem, rows.data(), p4.data() + (size_t) gr0 * 4, run_h, 0, nullptr, o);
++                    }
++                    for (const int i : out_idx) {  // the output rows this graph wants
++                        memcpy(h.data() + (size_t) i * H, run_h.data() + (size_t) (out_rows[i] - gr0) * H, H * sizeof(float));
++                    }
++                    // the prefill kernel leaves the recurrent state in the single-sequence pools: back into the slot's
++                    slot_copy_state(run.slot, false);
++                    slot_cell[(size_t) run.slot] = c + rem;
++                }
++            }
++        }
++    }
++    // 6. the head: the 8-row combined kernel on the batch decode's bf16 buffer, or the F32 path
++    {
++        GGML_LOG_INFO("axera qwen38_27b: multi: output head (direct %d)\n", direct != nullptr);
++        axera_timer th("output head (multi)");
++        head.bind(man.get("lm_head"), logits->src[0]);
++        if (man.has("lm_head.topk")) {
++            head.bind_topk(man.get("lm_head.topk"));
++        }
++        const bool combined = head.bind_combined(man.get("lm_head"), logits->src[0]);
++        if (man.has("lm_head.verify")) {
++            head.bind_combined4(man.get("lm_head.verify"), logits->src[0]);
++        }
++        if (man.has("lm_head.verify8")) {
++            head.bind_combined4(man.get("lm_head.verify8"), logits->src[0]);
++        }
++        if (combined) {
++            head.run_combined(g, names, h, T, &out_rows, direct);
++        } else {
++            head.run(g, names, h, T, nullptr, nullptr, &out_rows);
++        }
++    }
++    const bool warmup = names.find("inp_mixed_slots_dummy");
++    if (warmup) {  // the warm-up sequence must not make the first real prompt clear the state
++        seq->forget();
++        seq_state_load(nullptr);
++        slot_cell.assign((size_t) bdec_max_slots, -1);
++    }
++    return GGML_STATUS_SUCCESS;
++}
++
+ 
+ gdn_mtp_env qwen38_27b::mtp_env() {
+     gdn_mtp_env e;
+diff --git a/ggml/src/ggml-axera/ops/gdn_state.cpp b/ggml/src/ggml-axera/ops/gdn_state.cpp
+index e71a93f..a7b7a68 100644
+--- a/ggml/src/ggml-axera/ops/gdn_state.cpp
++++ b/ggml/src/ggml-axera/ops/gdn_state.cpp
+@@ -530,7 +530,18 @@ void gdn_state::prefill_pages(int64_t c0, int n, const ggml_bf16_t * x, const in
+         if (o.lastlen2) {
+             ((int32_t *) LASTLEN->vir)[1] = PG;
+         }
+-        ((int32_t *) CLOC->vir)[0] = (int32_t) (cell / PG);
++        // a multi-slot adapter's page range: the page table and the write cell name the slot's pages
++        GGML_ASSERT(o.page_base * PG + cell + v <= kv_cells);
++        if (o.page_base > 0 || indices_dirty) {
++            auto *     idx  = (int32_t *) INDICES->vir;
++            const int  npg  = o.page_base > 0 ? (int) std::min<int64_t>(NBLK, (cell + v + PG - 1) / PG) : NBLK;
++            for (int p = 0; p < npg; ++p) {
++                idx[p] = (int32_t) (o.page_base + p);
++            }
++            INDICES->flush(INDICES->vir, (size_t) npg * sizeof(int32_t));
++            indices_dirty = (o.page_base > 0);  // restored to the single-sequence layout by the next page_base 0 prefill
++        }
++        ((int32_t *) CLOC->vir)[0] = (int32_t) (o.page_base + cell / PG);
+         ((int32_t *) CLOC->vir)[1] = 0;
+         *(int32_t *) VALID->vir    = v;
+         for (const axera_cmm * b : { &INDPTR, &LASTLEN, &CLOC, &VALID }) {
+diff --git a/ggml/src/ggml-axera/ops/gdn_state.h b/ggml/src/ggml-axera/ops/gdn_state.h
+index 37575f5..9b7eaf2 100644
+--- a/ggml/src/ggml-axera/ops/gdn_state.h
++++ b/ggml/src/ggml-axera/ops/gdn_state.h
+@@ -32,6 +32,9 @@ struct gdn_prefill_opts {
+     int  pos_pad   = 0;      // the padding rows' positions: 0 zeros, 1 the page's first row's, 2 its last valid row's
+     bool seed_out0 = false;  // OUT[0] holds the first call's input too (a rotation that starts there)
+     bool lastlen2  = false;  // last_page_len has two entries
++    // a multi-slot adapter's (qwen38_27b at -np > 1) page range: the prefill kernel then reads and writes the pages
++    // of its slot (0: the pools' first pages, every other adapter)
++    int64_t page_base = 0;
+     // a merged head: before a page's calls (rows r0 .., v valid) / before each call (then run one by one) / after them
+     std::function<void(int r0, int v)> page_begin;
+     std::function<void(size_t k, bool last)> each;
+@@ -95,6 +98,7 @@ struct gdn_state {
+     axera_cmm                        A, COS, SIN, CS, PN, MASK;
+     axera_cmm                        VX, VCS, VPN, VMASK, VNT;
+     std::map<std::string, axera_cmm> banks;
++    bool                             indices_dirty = false;  // INDICES hold a slot's page range (gdn_prefill_opts::page_base)
+     // the prefill kernel's variants (rows descending; unused ones without a kernel) and their shared page inputs
+     gdn_page_set pfs[5];
+     axera_cmm    INDPTR, INDICES, LASTLEN, CLOC, VALID;  // the prefill kernel's weight banks (inputs k_<bank> of dec / ver)
+diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
+index 11c60a6..8567738 100644
+--- a/src/models/qwen35.cpp
++++ b/src/models/qwen35.cpp
+@@ -242,8 +242,8 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
+ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen35::graph::build_qkvz(
+                 ggml_tensor * input,
+                         int   il) {
+-    const int64_t n_seqs       = ubatch.n_seqs;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t n_seqs       = ubatch.equal_seqs() ? ubatch.n_seqs : 1;
++    const int64_t n_seq_tokens = ubatch.equal_seqs() ? ubatch.n_seq_tokens : ubatch.n_tokens;
+ 
+     ggml_tensor * qkv_mixed = build_lora_mm(model.layers[il].wqkv, input, model.layers[il].wqkv_s);
+     qkv_mixed = ggml_reshape_3d(ctx0, qkv_mixed, qkv_mixed->ne[0], n_seq_tokens, n_seqs);
+@@ -354,15 +354,16 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
+     const auto * mctx_cur = inp->mctx;
+ 
+     const int64_t d_inner      = hparams.ssm_d_inner;
+-    const int64_t n_seqs       = ubatch.n_seqs;
++    // a ragged ubatch (lanes of different lengths: -np > 1 with mixed prompt lengths) has no equal_seqs; its rows
++    // still run through the Axera kernels one sequence at a time, so build the graph for one sequence's tokens
++    const int64_t n_seqs       = ubatch.equal_seqs() ? ubatch.n_seqs : 1;
+     const int64_t head_k_dim   = hparams.ssm_d_state;
+     const int64_t num_k_heads  = hparams.ssm_n_group;
+     const int64_t num_v_heads  = hparams.ssm_dt_rank;
+     const int64_t head_v_dim   = d_inner / num_v_heads;
+-    const int64_t n_seq_tokens = ubatch.n_seq_tokens;
++    const int64_t n_seq_tokens = ubatch.equal_seqs() ? ubatch.n_seq_tokens : ubatch.n_tokens;
+ 
+     GGML_ASSERT(n_seqs != 0);
+-    GGML_ASSERT(ubatch.equal_seqs());
+     GGML_ASSERT(ubatch.n_tokens == n_seq_tokens * n_seqs);
+ 
+     // Input projections
