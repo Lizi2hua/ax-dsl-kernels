@@ -105,7 +105,7 @@ def main():
     os.makedirs(f"{a.pkg}/bench-logs", exist_ok=True)
     log = f"{a.pkg}/bench-logs/test_images_np{a.np}_server.log"
     print(f"=== -np {a.np}, concurrent image requests ===", flush=True)
-    p = test_np.start_server(a.pkg, a.np, a.port, log)
+    p = test_np.start_server(a.pkg, a.np, a.port, log, mmproj=True)
     ok_all = True
     for N in lanes:
         ok, tps, lines = image_lanes(a.port, N, a.tokens, a.pkg)

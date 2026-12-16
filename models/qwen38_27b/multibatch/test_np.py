@@ -61,12 +61,18 @@ def wait_health(port, proc, timeout=400):
 
 
 
-def start_server(pkg, np_, port, log):
+def start_server(pkg, np_, port, log, mmproj=False):
     env = dict(os.environ, LD_LIBRARY_PATH="/opt/lib", GGML_AXERA_KERNEL_DIR=f"{pkg}/kernels")
     ctx = 65536 if np_ > 1 else 16384
     extra = ["-np", str(np_), "--kv-unified", "--no-cache-prompt", "--slot-prompt-similarity", "0"] if np_ > 1 else ["-np", "1"]
-    cmd = [f"{pkg}/bin/llama-server", "-m", f"{pkg}/qwen3.8-27b-mxfp4.gguf", "-ngl", "99", "-c", str(ctx),
-           "-b", "4096", "-ub", "4096", *extra, "--cache-ram", "0",
+    vision = []
+    if mmproj:
+        mp = f"{pkg}/mmproj-qwen3.8-27b-bf16.gguf"
+        if os.path.exists(mp):
+            vision = ["--mmproj", mp, "--image-max-tokens", "768", "--jinja",
+                      "--chat-template-file", f"{pkg}/chat_template.jinja", "--reasoning", "off"]
+    cmd = [f"{pkg}/bin/llama-server", "-m", f"{pkg}/qwen3.8-27b-mxfp4.gguf", "-ngl", "99", *vision,
+           "-c", str(ctx), "-b", "4096", "-ub", "4096", *extra, "--cache-ram", "0",
            "--host", "127.0.0.1", "--port", str(port)]
     f = open(log, "w")
     p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, env=env, start_new_session=True)
@@ -161,7 +167,7 @@ def main():
         print(f"  -np 1 decode: {ref_tps:.2f} tok/s", flush=True)
 
     print(f"=== -np {a.np} ===", flush=True)
-    p = start_server(a.pkg, a.np, a.port, f"{a.pkg}/bench-logs/test_np{a.np}_server.log")
+    p = start_server(a.pkg, a.np, a.port, f"{a.pkg}/bench-logs/test_np{a.np}_server.log", mmproj=bool(a.images))
     post(a.port, PROMPTS[0], 8)  # warm-up
     ok_all = True
     for N in lanes:
