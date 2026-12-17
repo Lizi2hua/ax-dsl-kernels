@@ -1920,6 +1920,8 @@ def pre_qsa_opt_value(
         )
         if wo_shard:
             # 4-core OC-sharded W_o: 4x less w_o DDR (33.6 MB -> 8.4 MB/call)!
+            # Explicit consumer-done barriers after SHARED_OCM reads prevent allocator
+            # aliasing races between g_sh halves and branch_shared -> normed_all.
             oc_per_c = HIDDEN // 4  # 512
             oc_sl = slice(core * oc_per_c, (core + 1) * oc_per_c)
             wo_slice = qsa_w["w_o"][oc_sl, :]
@@ -1927,19 +1929,30 @@ def pre_qsa_opt_value(
             branch_shared = ax.dsl.create_tensor(
                 (rows, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_pre_qsa_branch_wos",
             )
-            # 2 x 128-row tiles keep gated_t_sh at 1.0 MiB SHOCM
+            g_sh = ax.dsl.create_tensor(
+                (rows // 2, Q_HEADS * HEAD_DIM), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_qsa_gsh",
+            )
+            gated_cur = gated
+            # 2 x 128-row tiles keep g_sh at 1.0 MiB SHOCM
             for t_half in range(2):
                 r_loc_sl = slice(t_half * (per_core // 2), (t_half + 1) * (per_core // 2))
                 r_sh_sl = slice(core * (per_core // 2), (core + 1) * (per_core // 2))
-                g_sh = ax.dsl.create_tensor((rows // 2, Q_HEADS * HEAD_DIM), ax.bf16, ax.MemoryType.SHARED_OCM, name=f"opt_qsa_gsh_{t_half}")
-                ax.dsl.move(gated[r_loc_sl, :], r=g_sh[r_sh_sl, :])
+                ax.dsl.move(gated_cur[r_loc_sl, :], r=g_sh[r_sh_sl, :])
                 axd.pub(g_sh)
                 g_sh = axd.sub(g_sh)
                 g_loc = ax.dsl.create_tensor((rows // 2, Q_HEADS * HEAD_DIM), ax.bf16)
                 ax.dsl.move(g_sh, r=g_loc)
+                if t_half == 0:
+                    # Consumer-done barrier so no core overwrites g_sh for t_half=1 before all 4 read t_half=0
+                    sync_g0 = ax.dsl.create_tensor((4, 1), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_qsa_gsh_done0")
+                    ax.dsl.move(g_loc[0:1, 0:1], r=sync_g0[core : core + 1, :])
+                    axd.pub(sync_g0)
+                    sync_g0 = axd.sub(sync_g0)
+                    z_g0 = ax.dsl.clip(ax.dsl.sub(sync_g0[0:1, :], sync_g0[0:1, :], output_dtype=ax.bf16), min=0.0, max=0.0)
+                    gated_cur = ax.dsl.add(gated, z_g0, output_dtype=ax.bf16)
                 bo_t = bank_linear(
                     g_loc, wo_slice, f"q38fn_qsa_o_sh{t_half}", banks=banks,
-                    ic_tile=1024, oc_tile=512,
+                    ic_tile=512, oc_tile=512,
                     weight_scale=wos_slice,
                     weight_scale2=qsa_w.get("w_o_scale2"),
                 )
@@ -1950,7 +1963,15 @@ def pre_qsa_opt_value(
                     ax.dsl.move(bo_t[src_sl, :], r=branch_shared[dst_r0 : dst_r0 + (per_core // 2), oc_sl])
             axd.pub(branch_shared)
             branch_shared = axd.sub(branch_shared)
-            branch_for_hc = branch_shared
+            # Copy this core's 64 rows to private OCM & fence before hc_write_norm allocates normed_all in SHARED_OCM
+            branch_loc = ax.dsl.create_tensor((per_core, HIDDEN), ax.bf16, name="opt_pre_qsa_branch_loc")
+            ax.dsl.move(branch_shared[start:stop], r=branch_loc)
+            sync_br = ax.dsl.create_tensor((4, 1), ax.bf16, ax.MemoryType.SHARED_OCM, name="opt_qsa_br_done")
+            ax.dsl.move(branch_loc[0:1, 0:1], r=sync_br[core : core + 1, :])
+            axd.pub(sync_br)
+            sync_br = axd.sub(sync_br)
+            z_br = ax.dsl.clip(ax.dsl.sub(sync_br[0:1, :], sync_br[0:1, :], output_dtype=ax.bf16), min=0.0, max=0.0)
+            branch_for_hc = ax.dsl.add(branch_loc, z_br, output_dtype=ax.bf16)
         else:
             branch_local = bank_linear(
                 gated, qsa_w["w_o"], "q38fn_qsa_o", banks=banks,

@@ -153,16 +153,16 @@ def build_pre_moe_ep4_kernel(run_mode: str = "CRUN"):
         ax.dsl.expand(zero_bf16, shape=(NUM_EXPERTS // cores, tokens), r=weight_map[es])
         axd.pub(token_map)
         axd.pub(weight_map)
-        axd.sub(token_map)
-        axd.sub(weight_map)
+        token_map = axd.sub(token_map)
+        weight_map = axd.sub(weight_map)
 
-        my_scratch = moe_scratch[core : core + 1].reshape(tokens + 1, HIDDEN)
+        my_scratch_init = moe_scratch[core : core + 1].reshape(tokens + 1, HIDDEN)
         if not (fuse_shared_into_s0 and core == 0):
             # When fuse_shared_into_s0=1, prepare_tile overwrites ALL of moe_scratch[0, :tokens, :] directly!
             z_tile = ax.dsl.expand(zero_bf16, shape=(256, HIDDEN))
             for r0 in range(0, tokens, 256):
-                ax.dsl.store(z_tile, r=my_scratch[r0 : r0 + 256])
-        ax.dsl.store(ax.dsl.expand(zero_bf16, shape=(1, HIDDEN)), r=my_scratch[tokens : tokens + 1])
+                ax.dsl.store(z_tile, r=my_scratch_init[r0 : r0 + 256])
+        ax.dsl.store(ax.dsl.expand(zero_bf16, shape=(1, HIDDEN)), r=my_scratch_init[tokens : tokens + 1])
 
         # 2) Preparation: Routing + Shared Expert -> store shared expert to moe_out[:, hs]
         normed = ax.dsl.create_tensor((row_tile, HIDDEN), ax.bf16, ax.MemoryType.SHARED_OCM)
@@ -271,10 +271,11 @@ def build_pre_moe_ep4_kernel(run_mode: str = "CRUN"):
         axd.pub(weight_map)
         if fuse_shared_into_s0:
             axd.pub(moe_scratch)
-        axd.sub(token_map)
-        axd.sub(weight_map)
+        token_map = axd.sub(token_map)
+        weight_map = axd.sub(weight_map)
         if fuse_shared_into_s0:
-            axd.sub(moe_scratch)
+            moe_scratch = axd.sub(moe_scratch)
+        my_scratch = moe_scratch[core : core + 1].reshape(tokens + 1, HIDDEN)
 
         # 3) 4-Way Expert-Parallel Routed Experts (ZERO cross-core barriers & ZERO SHARED_OCM inside!)
         # Snake-draft load balancing: sort all 256 experts by descending token count (15 us),
@@ -286,10 +287,10 @@ def build_pre_moe_ep4_kernel(run_mode: str = "CRUN"):
             e_counts_sh = ax.dsl.create_tensor((NUM_EXPERTS,), ax.int32, ax.MemoryType.SHARED_OCM, name="ep4_ecounts")
             ax.dsl.move(e_counts_loc, r=e_counts_sh[es])
             axd.pub(e_counts_sh)
-            axd.sub(e_counts_sh)
+            e_counts_sh = axd.sub(e_counts_sh)
             e_counts_f = ax.dsl.cast(e_counts_sh, dtype=ax.fp32)
-            # Break ties deterministically with tiny expert-id bias so all 4 cores produce IDENTICAL sort order!
-            tie_bias = ax.dsl.from_numpy(np.arange(NUM_EXPERTS, dtype=np.float32) * np.float32(1e-4))
+            # Break ties deterministically with 1e-3 expert-id bias (>2 ULP of FP32 even at count=4096, max 0.255 < 1.0)!
+            tie_bias = ax.dsl.from_numpy(np.arange(NUM_EXPERTS, dtype=np.float32) * np.float32(1e-3))
             _, sorted_ids = ax.dsl.topk(ax.dsl.add(e_counts_f, tie_bias, output_dtype=ax.fp32), k=NUM_EXPERTS, dim=0)
             snake_ranks = np.array(
                 [g * cores + (core if (g % 2 == 0) else (cores - 1 - core)) for g in range(NUM_EXPERTS // cores)],
@@ -449,8 +450,8 @@ def build_pre_moe_ep4_kernel(run_mode: str = "CRUN"):
         ax.dsl.store(ax.dsl.expand(done_val, shape=(1, 1, 16)), r=moe_scratch[core : core + 1, tokens : tokens + 1, :16])
         axd.pub(ep_done)
         axd.pub(moe_scratch)
-        axd.sub(ep_done)
-        axd.sub(moe_scratch)
+        ep_done = axd.sub(ep_done)
+        moe_scratch = axd.sub(moe_scratch)
         barrier_zero = ax.dsl.mul(
             ax.dsl.sum(ep_done.reshape(cores * 16), dim=0, output_dtype=ax.fp32),
             ax.dsl.zeros((1,), ax.fp32),
@@ -470,8 +471,8 @@ def build_pre_moe_ep4_kernel(run_mode: str = "CRUN"):
             if not fuse_shared_into_s0:
                 sh = ax.dsl.load(moe_out[start:stop_r, hs])
                 acc_fp32 = ax.dsl.add(acc_fp32, sh, output_dtype=ax.fp32)
-            if start == 0:
-                acc_fp32 = ax.dsl.add(acc_fp32, barrier_zero, output_dtype=ax.fp32)
+            # Attach barrier_zero to EVERY tile so no start > 0 tile can hoist ahead of ep_done!
+            acc_fp32 = ax.dsl.add(acc_fp32, barrier_zero, output_dtype=ax.fp32)
             acc = ax.dsl.cast(acc_fp32, dtype=ax.bf16)
             _hc_write(
                 res_mid[start:stop_r, :, hs],

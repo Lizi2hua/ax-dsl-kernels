@@ -74,7 +74,7 @@ def ple_prefill_opt(
     vt_i = ax.dsl.load(valid_tokens)  # [1] INT32
     row_arange = ax.dsl.from_numpy(np.arange(ROWS, dtype=np.int32))
     valid_i = ax.dsl.clip(ax.dsl.sub(vt_i, row_arange, output_dtype=ax.int32), min=0, max=1)  # [256] INT32
-    valid_bf16 = ax.dsl.cast(valid_i, dtype=ax.bf16).reshape(ROWS, 1)
+    valid_f32 = ax.dsl.cast(valid_i, dtype=ax.fp32).reshape(ROWS, 1)
 
     # 1) Load 256-row ple_embd ONCE (1.0 MB) & run 4-core sharded ple_value ONCE (1.05 MB/core!)
     emb = ax.dsl.load(ple_embd.reshape(ROWS, HIDDEN))  # [256, 2048] BF16
@@ -115,7 +115,7 @@ def ple_prefill_opt(
 
     hist_cur = hist_init
     normed_tiles = []
-    last_conv_probe = None
+    first_conv_probe = None
     for r0 in range(0, ROWS, TILE_R):
         r1 = r0 + TILE_R
         x_t = ax.dsl.load(res_in[r0:r1, core : core + 1, :]).reshape(TILE_R, HIDDEN)  # [64, 2048] FP32 (512 KB)
@@ -133,7 +133,7 @@ def ple_prefill_opt(
         sgn = ax.dsl.sub(pos, neg, output_dtype=ax.bf16)
         gate_t = sigmoid_exp(ax.dsl.mul(root, sgn, output_dtype=ax.bf16), dtype=ax.bf16)  # [64, 1] BF16
 
-        vm_t = valid_bf16[r0:r1, :]
+        vm_t = valid_f32[r0:r1, :]
         gated_t = ax.dsl.mul(ax.dsl.mul(val_full[r0:r1, :], gate_t, output_dtype=ax.bf16), vm_t, output_dtype=ax.bf16)
         normed_t = ax.dsl.mul(rmsnorm_fp32(gated_t, g_cnv, eps=1e-6, out_dtype=ax.bf16), vm_t, output_dtype=ax.bf16)
         normed_tiles.append(normed_t)
@@ -144,7 +144,9 @@ def ple_prefill_opt(
             s0 = k * PLE_DIL
             acc = ax.dsl.add(acc, ax.dsl.mul(win_t[s0 : s0 + TILE_R, :], wc_t[k : k + 1, :], output_dtype=ax.fp32), output_dtype=ax.fp32)
         conv_out_t = ax.dsl.mul(ax.dsl.silu(acc, output_dtype=ax.bf16), vm_t, output_dtype=ax.bf16)
-        last_conv_probe = conv_out_t[0:1, 0:1]
+        if r0 == 0:
+            # Always probe row 0 (valid_tokens >= 1), never invalid tail row 192!
+            first_conv_probe = conv_out_t[0:1, 0:1]
         hist_cur = win_t[TILE_R : TILE_R + PLE_HIST, :]
 
         contrib_t = ax.dsl.add(gated_t, conv_out_t, output_dtype=ax.bf16)
@@ -155,7 +157,7 @@ def ple_prefill_opt(
     conv_in = ax.dsl.concat(hist_init, *normed_tiles, dim=0)  # [265, 2048] BF16
     offs9 = ax.dsl.from_numpy(np.arange(PLE_HIST, dtype=np.int32))
     st_rows = ax.dsl.add(vt_i, offs9, output_dtype=ax.int32)
-    zero_gate = ax.dsl.clip(ax.dsl.sub(last_conv_probe, last_conv_probe, output_dtype=ax.bf16), min=0.0, max=0.0)
+    zero_gate = ax.dsl.clip(ax.dsl.sub(first_conv_probe, first_conv_probe, output_dtype=ax.bf16), min=0.0, max=0.0)
     new_state_c = ax.dsl.add(ax.dsl.index_select(conv_in, st_rows, dim=0), zero_gate, output_dtype=ax.bf16)
     ax.dsl.store(new_state_c.reshape(1, PLE_HIST, HIDDEN), r=ple_state[:, :, col_sl])
     return res_out
