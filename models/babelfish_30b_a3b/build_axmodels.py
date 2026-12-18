@@ -6,6 +6,7 @@ No real model weights are required: all shapes come from Babelfish-30B-A3B/confi
 Examples:
   python build_axmodels.py ./out --target audio --compile-only
   python build_axmodels.py ./out --target decode --compile-only
+  python build_axmodels.py ./out --target batch_decode --compile-only
   python build_axmodels.py ./out --target prefill --compile-only
   python build_axmodels.py ./out --target all --compile-only
 """
@@ -32,8 +33,7 @@ from babelfish_audio_kernel import (  # noqa: E402
     random_weights as audio_random_weights,
 )
 from babelfish_text_kernel import (  # noqa: E402
-    TOPK as CHUNK_TOP,
-    TOPK_CHUNKS as CHUNK_N,
+    create_babelfish_batch_decode_kernel,
     create_babelfish_kernel,
     enable_nonzero_padding,
     prefixed_group_arguments,
@@ -54,6 +54,7 @@ DEFAULT_CONTEXT_PAGES = 256
 HEADROOM_PAGES = 16
 HEAD_ROWS_PREFILL = 256
 HEAD_ROWS_DECODE = 1
+BATCH_DECODE_ROWS = 8
 GROUPS = 8
 GROUP_LAYERS = 6
 ROT = HD
@@ -67,26 +68,30 @@ def rope_tables(rows: int):
     return ang.cos().contiguous(), ang.sin().contiguous()
 
 
-def nv(n: int, k: int, rng: torch.Generator):
+def nv(n: int, k: int, rng: torch.Generator, empty: bool = False):
+    if empty:
+        q = torch.empty((n, k // 2), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        s = torch.empty((n, k // 16), dtype=torch.uint8).view(torch.float8_e4m3fn)
+        return q, s
     q = torch.randint(0, 256, (n, k // 2), generator=rng, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
     s = torch.randint(120, 126, (n, k // 16), generator=rng, dtype=torch.uint8).view(torch.float8_e4m3fn)
     return q, s
 
 
-def attn_weights(rng: torch.Generator):
+def attn_weights(rng: torch.Generator, empty: bool = False):
     w = {
         "w_norm_attn": torch.ones(H, dtype=torch.float32),
         "w_norm_q": torch.ones(HD, dtype=torch.float32),
         "w_norm_k": torch.ones(HD, dtype=torch.float32),
     }
     for name, (n, k) in (("q", (HQ * HD, H)), ("k", (KVH * HD, H)), ("v", (KVH * HD, H)), ("o", (H, HQ * HD))):
-        w["w_" + name], w["w_scale_" + name] = nv(n, k, rng)
+        w["w_" + name], w["w_scale_" + name] = nv(n, k, rng, empty=empty)
         w["w_scale2_" + name] = torch.ones(1, dtype=torch.float32)
         w["w_zeropoint_" + name] = torch.zeros(1, dtype=torch.bfloat16)
     return w
 
 
-def moe_weights(rng: torch.Generator):
+def moe_weights(rng: torch.Generator, empty: bool = False):
     w = {
         "input_norm_w": torch.ones(H, dtype=torch.float32),
         "add_residual": True,
@@ -109,21 +114,21 @@ def moe_weights(rng: torch.Generator):
         "w_scale_route": torch.ones((E, 1), dtype=torch.float32),
         "w_scale2_route": torch.ones(1, dtype=torch.float32),
     }
-    q, s = nv(E * 2 * MI, H, rng)
+    q, s = nv(E * 2 * MI, H, rng, empty=empty)
     q = q.reshape(E, 2 * MI, H // 2)
     s = s.reshape(E, 2 * MI, H // 16)
     s2 = torch.ones(E, 2, dtype=torch.float32)
     w["w_gate"], w["w_scale_gate"], w["w_scale2_gate"] = q, s, s2
     w["w_up"], w["w_scale_up"], w["w_scale2_up"] = q, s, s2
-    q, s = nv(E * H, MI, rng)
+    q, s = nv(E * H, MI, rng, empty=empty)
     w["w_down"] = q.reshape(E, H, MI // 2)
     w["w_scale_down"] = s.reshape(E, H, MI // 16)
     w["w_scale2_down"] = torch.ones(E, dtype=torch.float32)
     return w
 
 
-def head_weights(rng: torch.Generator):
-    q, s = nv(VOCAB, H, rng)
+def head_weights(rng: torch.Generator, empty: bool = False):
+    q, s = nv(VOCAB, H, rng, empty=empty)
     return {
         "head_norm": torch.ones(H, dtype=torch.float32),
         "head_w": q,
@@ -132,9 +137,37 @@ def head_weights(rng: torch.Generator):
     }
 
 
-def make_layouts(group_count: int, pages: int, rng: torch.Generator):
+def make_layouts(group_count: int, pages: int, rng: torch.Generator, empty: bool = False):
+    import gc, pickle
+    from babelfish_text_kernel import _rename_layout_expr
     xs = []
     tensors = {}
+    if empty:
+        kv_dummy = torch.zeros((1, 1, HD), dtype=torch.bfloat16)
+        layers = [(kv_dummy, attn_weights(rng, empty=True), moe_weights(rng, empty=True)) for _ in range(GROUP_LAYERS)]
+        layout0, weights0 = prefixed_group_arguments(layers, prefix="g0_")
+        specs = [(k, tuple(v.shape), v.dtype) for k, v in weights0.items()]
+        raw0 = pickle.loads(layout0)
+        del layers, weights0
+        gc.collect()
+        for gi in range(group_count):
+            pre = f"g{gi}_"
+            rename = {k: pre + k[3:] for k, _, _ in specs}
+            lay_i = tuple(
+                (
+                    _rename_layout_expr(kv, rename),
+                    {nm: _rename_layout_expr(val, rename) for nm, val in attn.items()},
+                    {nm: _rename_layout_expr(val, rename) for nm, val in mlp.items()},
+                )
+                for kv, attn, mlp in raw0
+            )
+            xs.append(pickle.dumps(lay_i, protocol=5))
+            for k, shp, dt in specs:
+                tensors[pre + k[3:]] = torch.empty(shp, dtype=dt)
+            for j in range(GROUP_LAYERS):
+                tensors[f"{pre}kv{j}"] = torch.empty((pages, 2, KVH, 256, HD), dtype=torch.bfloat16)
+            print(f"group {gi}: {GROUP_LAYERS} moe layers, {len(specs) + GROUP_LAYERS} banks", flush=True)
+        return tuple(xs), tensors
     for gi in range(group_count):
         kv_dummy = torch.zeros((1, 1, HD), dtype=torch.bfloat16)
         layers = [(kv_dummy, attn_weights(rng), moe_weights(rng)) for _ in range(GROUP_LAYERS)]
@@ -180,14 +213,14 @@ def build_audio(out: Path, hf_dir: Path, n_chunks: int, compile_only: bool):
 
 def build_text(out: Path, rows: int, pages: int, compile_only: bool):
     rng = torch.Generator().manual_seed(20261210)
-    group_count = GROUPS if rows <= 256 else 1
-    lay, bank_weights = make_layouts(group_count, pages, rng)
-    weights = dict(head_weights(rng))
+    group_count = GROUPS if rows == 1 else 1
+    lay, bank_weights = make_layouts(group_count, pages, rng, empty=compile_only)
+    weights = dict(head_weights(rng, empty=compile_only))
     weights.update(bank_weights)
     cos, sin = rope_tables(max(rows, 1))
-    if rows > 256:
+    if rows > 1:
         enable_nonzero_padding()
-    hr = HEAD_ROWS_PREFILL if rows != 1 else HEAD_ROWS_DECODE
+    hr = HEAD_ROWS_PREFILL if rows == 4096 else HEAD_ROWS_DECODE
     tag = "prefill4096" if rows == 4096 else "prefill256" if rows == 256 else "decode1"
     cache_dir = out / f"cache_{tag}"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -217,10 +250,7 @@ def build_text(out: Path, rows: int, pages: int, compile_only: bool):
     head_x = torch.empty((hr, H), dtype=torch.bfloat16)
     head_logits = torch.empty((hr, VOCAB), dtype=torch.float32)
     head_ids = torch.empty((hr,), dtype=torch.int32)
-    topk_v = torch.empty((1, CHUNK_N * CHUNK_TOP), dtype=torch.float32)
-    topk_i = torch.empty((1, CHUNK_N * CHUNK_TOP), dtype=torch.int32)
-    vmax = torch.empty((1,), dtype=torch.float32)
-    sumexp = torch.empty((1,), dtype=torch.float32)
+    head_top_vals = torch.empty((hr,), dtype=torch.float32)
 
     t0 = time.time()
     print(
@@ -231,7 +261,56 @@ def build_text(out: Path, rows: int, pages: int, compile_only: bool):
     args = (
         x, pos, indptr, indices, last, loc, output,
         head_x, head_rows, head_run, head_logits, head_ids,
-        topk_v, topk_i, vmax, sumexp, cos, sin, lay, vt,
+        head_top_vals, cos, sin, lay, vt,
+    )
+    if compile_only:
+        compiled = Path(kernel[4, 4].compile(*args, **weights))
+    else:
+        kernel[4, 4](*args, **weights)
+        cands = sorted(cache_dir.glob("*.compiled.axmodel"), key=lambda p: p.stat().st_mtime)
+        compiled = cands[-1]
+    dest = out / f"babelfish_{tag}.axmodel"
+    shutil.copyfile(compiled, dest)
+    print(f"[text/{tag}] DONE {time.time() - t0:.1f}s -> {dest} ({dest.stat().st_size} bytes)", flush=True)
+
+
+def build_batch_decode(out: Path, pages: int, compile_only: bool):
+    rng = torch.Generator().manual_seed(20261210)
+    lay, bank_weights = make_layouts(GROUPS, pages, rng, empty=compile_only)
+    weights = dict(head_weights(rng, empty=compile_only))
+    weights.update(bank_weights)
+    cos, sin = rope_tables(BATCH_DECODE_ROWS)
+    tag = "batch_decode8"
+    cache_dir = out / f"cache_{tag}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    kernel = create_babelfish_batch_decode_kernel(
+        sorted(weights.keys()),
+        wrapper_dir=cache_dir,
+        func_name=f"forward_babelfish_{tag}",
+        run_mode=ax.RunMode.CRUN,
+        enable_cache=True,
+        cache_path=cache_dir,
+        dump_path=out / f"artifacts_{tag}",
+    )
+    x = (torch.randn(BATCH_DECODE_ROWS, H, generator=rng) * 0.03).bfloat16()
+    request_count = torch.tensor([BATCH_DECODE_ROWS], dtype=torch.int32)
+    indptr = torch.arange(BATCH_DECODE_ROWS + 1, dtype=torch.int32)
+    indices = torch.zeros(pages, dtype=torch.int32)
+    valid_kv_len = torch.full((BATCH_DECODE_ROWS,), 16, dtype=torch.int32)
+    cache_location = torch.zeros((BATCH_DECODE_ROWS, 2), dtype=torch.int32)
+    output = torch.empty_like(x)
+    head_logits = torch.empty((BATCH_DECODE_ROWS, VOCAB), dtype=torch.float32)
+    head_ids = torch.empty((BATCH_DECODE_ROWS,), dtype=torch.int32)
+    head_top_vals = torch.empty((BATCH_DECODE_ROWS,), dtype=torch.float32)
+
+    t0 = time.time()
+    print(
+        f"[text/{tag}] compiling rows={BATCH_DECODE_ROWS} groups={GROUPS} pages={pages} vocab={VOCAB} ...",
+        flush=True,
+    )
+    args = (
+        x, request_count, indptr, indices, valid_kv_len,
+        cache_location, output, head_logits, head_ids, head_top_vals, cos, sin, lay,
     )
     if compile_only:
         compiled = Path(kernel[4, 4].compile(*args, **weights))
@@ -247,7 +326,7 @@ def build_text(out: Path, rows: int, pages: int, compile_only: bool):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out", type=Path)
-    ap.add_argument("--target", choices=("audio", "prefill", "decode", "all"), default="all")
+    ap.add_argument("--target", choices=("audio", "prefill", "prefill256", "decode", "batch_decode", "all"), default="all")
     ap.add_argument("--hf-dir", type=Path, default=DEFAULT_HF_DIR)
     ap.add_argument("--context-pages", type=int, default=DEFAULT_CONTEXT_PAGES,
                     help="context pages (256 cells/page); 256 -> 65536 context")
@@ -262,8 +341,12 @@ def main():
         build_audio(a.out, a.hf_dir, a.audio_chunks, a.compile_only)
     if a.target in ("prefill", "all"):
         build_text(a.out, 4096, pages, a.compile_only)
+    if a.target in ("prefill256", "all"):
+        build_text(a.out, 256, pages, a.compile_only)
     if a.target in ("decode", "all"):
         build_text(a.out, 1, pages, a.compile_only)
+    if a.target in ("batch_decode", "all"):
+        build_batch_decode(a.out, pages, a.compile_only)
 
 
 if __name__ == "__main__":
