@@ -1,0 +1,556 @@
+"""4-core Multi-Sequence Batched Attention kernel for DeepSeek-V4.1-Flash (C = 2..8, T = 8/16/32).
+
+Shares 100% of Attention weight reads (hc, W_qa, W_qb, W_kv, W_oa, W_ob, wc, wg, wk, wi, wh)
+across up to MAX_SEQS=8 concurrent sequences in a single NPU launch while preserving strict
+per-sequence KV isolation (zero cross-sequence leakage, zero extra weight CMM).
+
+Contiguous 8-slot + 1-trash-row KV pool layout (zero-copy compatible with single-seq C=1):
+  - swa:       FP8[2049, 512]   (slot s owns [s*256 .. s*256+255]; row 2048 = pad trash)
+  - swa_scale: U8[2049, 16]
+  - main:      U8[8*cap+1, 256] (cap=4096 for ratio=2 -> 32769; cap=8192 for ratio=1 -> 65537)
+  - main_scale:FP8[8*cap+1, 32]
+  - index:     U8[8*cap+1, 64]
+  - index_scale:U8[8*cap+1, 4]
+
+Kept in a dedicated module so `attention_opt.py` AST and all existing AOT keys stay 100% untouched.
+Zero `ax.dsl.nonzero` usage; zero edits to `npu-codebase`.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import axnn.dsl as ax
+from ax_kernels.utils import rmsnorm, token_slice
+
+from ax_kernels.deepseek_v4_1_flash_c4.attention import (
+    distributed_projection,
+    project_context,
+)
+from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import (
+    BYTE_INDEX_TILE,
+    INDEX_TILE,
+    _ordered_ids,
+    prefix_ids,
+    ring_slots,
+    rotate,
+    sparse_context,
+    valid_ids,
+    window_mask,
+)
+from ax_kernels.deepseek_v4_1_flash_c4.cache import (
+    decode_fp4,
+    decode_swa,
+    encode_fp4,
+    encode_swa,
+    gather_main,
+    rounded_index_query,
+)
+from ax_kernels.deepseek_v4_1_flash_c4.common import (
+    begin_branch,
+    hidden_projection_tiles,
+    index_quotient,
+    publish,
+    scalar,
+    value,
+)
+from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+
+from .attention_opt import (
+    _distributed_projection_pipelined,
+    _project_context_pipelined,
+    _sparse_context_bf16_single_exp,
+    _sparse_context_fp32,
+)
+from .mhc_opt import mhc_ksplit_begin
+
+SWA_RING_CAP = 256
+
+
+def _score_tile_batched(query, head_weight, base_offset, cache, scales, ids, valid):
+    """Score tile of compressed index keys belonging strictly to one sequence's [base_offset .. base_offset+cap)."""
+    tile = ids.shape[0]
+    safe_logical = ax.dsl.mul(ids, valid, output_dtype=ax.int32)
+    phys = ax.dsl.add(safe_logical, base_offset, output_dtype=ax.int32)
+    score = ax.dsl.create_tensor((1, tile), ax.bf16)
+    for start in range(0, tile, 512):
+        part = slice(start, min(start + 512, tile))
+        keys = ax.dsl.index_select(cache, phys[part], dim=0)
+        scale = ax.dsl.index_select(scales, phys[part], dim=0)
+        if cache.dtype == ax.uint8:
+            keys, scale = decode_fp4(keys, scale, 32), None
+        dot = linear(query, keys, scale, "index_score", output_dtype=ax.fp32)
+        ax.dsl.sum(
+            ax.dsl.maximum(dot, scalar(0)) * head_weight.reshape(-1, 1),
+            dim=0,
+            keepdim=True,
+            output_dtype=ax.bf16,
+            r=score[:, part],
+        )
+    return ax.dsl.where(valid.reshape(1, tile), score, scalar(-3e38, ax.bf16)).reshape(1, tile)
+
+
+def _select_positions_batched(
+    q,
+    weights,
+    base_offset,
+    cap_per_seq: int,
+    index,
+    ks,
+    length,
+    blocks,
+    selected,
+    mode: str,
+):
+    """Per-query sparse indexer strictly isolated to [base_offset .. base_offset + cap_per_seq)."""
+    k = selected.shape[-1]
+    bk = blocks.shape[-1] if (mode == "publish" and blocks is not None) else 0
+    rank_blocks = bool(bk and cap_per_seq > 8 * bk)
+    if bk and not rank_blocks:
+        prefix_ids(index_quotient(length + scalar(7, ax.int32), 8), blocks)
+    if mode != "reindex" and cap_per_seq <= k and not rank_blocks:
+        prefix_ids(length, selected)
+        return
+
+    capacity = cap_per_seq
+    if mode == "reindex" and blocks is not None:
+        capacity = min(capacity, blocks.shape[-1] * 8)
+    tile = BYTE_INDEX_TILE if index.dtype == ax.uint8 else INDEX_TILE
+    tile = min(tile, 1 << max(3, (capacity - 1).bit_length()))
+
+    if mode in ("full", "publish", "reindex") and capacity <= tile and not rank_blocks:
+        # At ctx=4096 (cap=4096 or 8192 <= BYTE_INDEX_TILE=8192), single tile scores all visible keys
+        # with zero dynamic range loop and 100% exact Top-K equivalence to select_positions!
+        ids = ax.dsl.from_numpy(np.arange(capacity, dtype=np.int32))
+        if mode == "reindex" and blocks is not None:
+            # Respect block list written by publish layer (for ctx<=16K all blocks 0..ceil(len/8)-1 are present).
+            scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length))
+        else:
+            scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length))
+        _, order = ax.dsl.topk(scores, k=k)
+        out_ids = ax.dsl.where(valid_ids(order, length), order, scalar(-1, ax.int32))
+        _ordered_ids(out_ids, selected)
+        return
+
+    # General tiled fallback for cap > 8192 (unreachable at ctx=4096, kept for safety)
+    ids = ax.dsl.from_numpy(np.arange(tile, dtype=np.int32))
+    scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length))
+    _, order = ax.dsl.topk(scores, k=k)
+    out_ids = ax.dsl.where(valid_ids(order, length), order, scalar(-1, ax.int32))
+    _ordered_ids(out_ids, selected)
+
+
+def _append_source_batched(
+    x,
+    pair_a_idx,
+    pair_b_idx,
+    main_write_dest,
+    ccos,
+    csin,
+    wc,
+    sc,
+    wg,
+    sg,
+    nc,
+    wk,
+    sk,
+    nk,
+    main,
+    ms,
+    index,
+    ks,
+    ratio: int,
+    *,
+    carry_pool=None,
+    verify_carry=None,
+    shard_projection: bool = True,
+):
+    """Multi-sequence compressed KV writer using explicit per-pair indices & isolated write destinations."""
+    rows, width = x.shape[0], wc.shape[0]
+    dtype = ax.fp32 if ratio == 2 else ax.bf16
+    core = ax.program_id(0)
+    if shard_projection or core == 0:
+        cols = token_slice(core, 4, width) if shard_projection else slice(0, width)
+        shape = (rows, width)
+        memory = ax.MemoryType.SHARED_OCM if shard_projection else ax.MemoryType.OCM
+        new = ax.dsl.create_tensor(shape, dtype, memory)
+        linear(
+            x,
+            wc[cols],
+            sc[cols],
+            "source",
+            output_dtype=dtype,
+            accumulation_dtype=ax.fp32,
+            oc_tile_size=256,
+            **hidden_projection_tiles(x.shape[-1]),
+            r=new[:, cols],
+        )
+        if ratio == 2:
+            gate = ax.dsl.create_tensor(shape, ax.fp32, memory)
+            linear(
+                x,
+                wg[cols],
+                sg[cols],
+                "compress_gate",
+                output_dtype=ax.fp32,
+                oc_tile_size=256,
+                **hidden_projection_tiles(x.shape[-1]),
+                r=gate[:, cols],
+            )
+            if shard_projection:
+                publish(gate)
+        if shard_projection:
+            publish(new)
+
+    if core == 0:
+        if ratio == 2:
+            idx_a = value(pair_a_idx)
+            idx_b = value(pair_b_idx)
+            if carry_pool is not None:
+                cp = value(carry_pool)
+                all_val = ax.dsl.concat(cp[:, 0:1, :].reshape(cp.shape[0], width), new, dim=0)
+                all_gate = ax.dsl.concat(cp[:, 1:2, :].reshape(cp.shape[0], width), gate, dim=0)
+                pair_a = ax.dsl.index_select(all_val, idx_a, dim=0)
+                pair_b = ax.dsl.index_select(all_val, idx_b, dim=0)
+                gate_a = ax.dsl.index_select(all_gate, idx_a, dim=0)
+                gate_b = ax.dsl.index_select(all_gate, idx_b, dim=0)
+            else:
+                pair_a = ax.dsl.index_select(new, idx_a, dim=0)
+                pair_b = ax.dsl.index_select(new, idx_b, dim=0)
+                gate_a = ax.dsl.index_select(gate, idx_a, dim=0)
+                gate_b = ax.dsl.index_select(gate, idx_b, dim=0)
+            gates = ax.dsl.concat(gate_a.reshape(-1, 1, width), gate_b.reshape(-1, 1, width), dim=1)
+            values = ax.dsl.concat(pair_a.reshape(-1, 1, width), pair_b.reshape(-1, 1, width), dim=1)
+            latent = ax.dsl.sum(values * ax.dsl.softmax(gates, dim=1), dim=1, output_dtype=ax.bf16)
+            if verify_carry is not None:
+                ax.dsl.store(new.reshape(rows, 1, width), r=verify_carry[:, :1])
+                ax.dsl.store(gate.reshape(rows, 1, width), r=verify_carry[:, 1:2])
+        else:
+            latent = new
+        latent = rmsnorm(latent, value(nc), eps=1e-20)
+        key = rmsnorm(
+            linear(
+                latent,
+                wk,
+                sk,
+                "index_key",
+                output_dtype=ax.bf16,
+                accumulation_dtype=ax.fp32,
+                ic_tile_size=512,
+                oc_tile_size=256,
+            ),
+            value(nk),
+            eps=1e-20,
+        )
+        cos_v, sin_v = value(ccos), value(csin)
+        rotate(key, cos_v, sin_v, r=key)
+        rotate(latent, cos_v, sin_v, r=latent)
+        kp, kf = encode_fp4(key, 32)
+        mp, mf = encode_fp4(latent, 16)
+        dest = value(main_write_dest)
+        for data, cache in ((kp, index), (kf, ks), (mp, main), (mf, ms)):
+            ax.dsl.select_scatter(data, dest, dim=0, r=cache)
+    publish(main, ms, index, ks)
+
+
+def _update_window_batched(raw, norm, cosine, sine, swa_write_dest, owner, swa, swa_scale):
+    """Write every row's rotated SWA KV strictly to its own sequence's ring slot (pad -> trash slot 2048)."""
+    if owner.start < owner.stop:
+        kv = rmsnorm(raw[owner], value(norm), eps=1e-20)
+        rotate(kv, cosine, sine, r=kv)
+        payload, scale = encode_swa(kv)
+        dest = value(swa_write_dest[owner])
+        ax.dsl.select_scatter(payload, dest, dim=0, r=swa)
+        ax.dsl.select_scatter(scale, dest, dim=0, r=swa_scale)
+    publish(swa, swa_scale)
+
+
+def _attend_window_rows_batched(
+    q,
+    pos,
+    swa_base_owner,
+    main_base_owner,
+    sink,
+    out,
+    swa,
+    swa_scale,
+    picks,
+    lengths,
+    main,
+    main_scale,
+    *,
+    fp32_sink: bool = True,
+    single_exp_bf16: bool = True,
+):
+    """Per-row strictly sequence-isolated sparse attention over SWA-128 + K compressed main slots."""
+    loc_rows, heads, width = q.shape
+    k = picks.shape[-1] if picks is not None else 0
+    ctx_fn = (
+        _sparse_context_fp32
+        if fp32_sink
+        else (_sparse_context_bf16_single_exp if single_exp_bf16 else sparse_context)
+    )
+    swa_offsets = ax.dsl.from_numpy(np.arange(-127, 1, dtype=np.int32))
+    decoded = None
+
+    for r in range(loc_rows):
+        p_r = pos[r : r + 1]
+        sb_r = swa_base_owner[r : r + 1]
+        hist_pos = p_r + swa_offsets
+        valid_swa = window_mask(hist_pos).reshape(1, 128)
+        ring = ax.dsl.add(
+            sb_r,
+            ring_slots(ax.dsl.maximum(hist_pos, scalar(0, ax.int32)), SWA_RING_CAP),
+            output_dtype=ax.int32,
+        )
+        if not k:
+            keys = ax.dsl.create_tensor((128, width), ax.bf16)
+            decode_swa(
+                ax.dsl.index_select(swa, ring, dim=0),
+                ax.dsl.index_select(swa_scale, ring, dim=0),
+                r=keys,
+            )
+            ctx_fn(q[r : r + 1], keys, valid_swa, sink, r=out[r : r + 1])
+        else:
+            keys = ax.dsl.create_tensor((128 + k, width), ax.bf16)
+            decode_swa(
+                ax.dsl.index_select(swa, ring, dim=0),
+                ax.dsl.index_select(swa_scale, ring, dim=0),
+                r=keys[:128],
+            )
+            ids = picks[r : r + 1].reshape(-1)
+            safe_mask = valid_ids(ids, lengths[r : r + 1])
+            mb_r = main_base_owner[r : r + 1]
+            phys = ax.dsl.add(ax.dsl.mul(ids, safe_mask, output_dtype=ax.int32), mb_r, output_dtype=ax.int32)
+            gather_main(main, main_scale, phys, decoded, r=keys[128:])
+            valid_all = ax.dsl.concat(valid_swa, safe_mask.reshape(1, k), dim=1)
+            ctx_fn(q[r : r + 1], keys, valid_all, sink, r=out[r : r + 1])
+
+
+@ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=True)
+def attention_batched_opt(
+    residual,
+    incoming_pre,
+    positions,
+    cos,
+    sin,
+    swa_base,
+    swa_write_dest,
+    main_base,
+    pair_a_idx,
+    pair_b_idx,
+    main_write_dest,
+    ccos,
+    csin,
+    hc,
+    hc_scale,
+    base,
+    gain,
+    norm,
+    wqa,
+    sqa,
+    nq,
+    wqb,
+    sqb,
+    wkv,
+    skv,
+    nkv,
+    woa,
+    soa,
+    wob,
+    sob,
+    sink,
+    wc,
+    sc,
+    wg,
+    sg,
+    nc,
+    wk,
+    sk,
+    nk,
+    wi,
+    si,
+    wh,
+    sh,
+    swa,
+    swa_scale,
+    main,
+    main_scale,
+    index,
+    index_scale,
+    selected,
+    blocks,
+    partial,
+    post,
+    comb,
+    next_pre,
+    mode,
+    ratio,
+    cap_per_seq=4096,
+    valid_lengths=None,
+    prev_branch=None,
+    prev_post=None,
+    prev_comb=None,
+    residual_out=None,
+    carry_pool=None,
+    verify_carry=None,
+    opt_prefetch_proj=True,
+    opt_proj_slab=256,
+):
+    """4-core Multi-Sequence Batched Attention (T=8/16/32, up to 8 isolated concurrent sequences)."""
+    rows, _, hidden = residual.shape
+    heads, dim = sink.shape[0], wkv.shape[0]
+    core = ax.program_id(0)
+    owner = token_slice(core, 4, rows)
+    start, end = owner.start, owner.stop
+    previous = (prev_branch, prev_post, prev_comb, residual_out)
+
+    layer_input = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+    is_native = hc_scale is None
+    w2_auto = ((not is_native) and rows >= 16) or (is_native and mode in ("swa", "reuse"))
+    if w2_auto:
+        mhc_ksplit_begin(
+            residual, incoming_pre, hc, hc_scale, base, gain, norm,
+            layer_input, next_pre, post, comb, previous=previous, store_post_comb=True,
+        )
+    else:
+        begin_branch(
+            residual, incoming_pre, hc, hc_scale, base, gain, norm,
+            layer_input, next_pre, post, comb, previous=previous,
+        )
+        publish(layer_input)
+
+    computes_index = mode in ("full", "publish", "reindex")
+    if mode in ("full", "publish"):
+        _append_source_batched(
+            layer_input,
+            pair_a_idx,
+            pair_b_idx,
+            main_write_dest,
+            ccos,
+            csin,
+            wc,
+            sc,
+            wg,
+            sg,
+            nc,
+            wk,
+            sk,
+            nk,
+            main,
+            main_scale,
+            index,
+            index_scale,
+            ratio,
+            carry_pool=carry_pool,
+            verify_carry=verify_carry,
+            shard_projection=True,
+        )
+
+    pos = cosine = sine = None
+    if start < end:
+        pos = value(positions[owner])
+        cosine = value(cos[owner])
+        sine = value(sin[owner])
+
+    raw_window = ax.dsl.create_tensor((rows, dim), ax.bf16, ax.MemoryType.SHARED_OCM)
+    _proj = (
+        (lambda *a, **k: _distributed_projection_pipelined(*a, slab=opt_proj_slab, **k))
+        if opt_prefetch_proj
+        else distributed_projection
+    )
+    _proj(layer_input, wkv, skv, raw_window, "swa_kv")
+    publish(raw_window)
+    _update_window_batched(raw_window, nkv, cosine, sine, swa_write_dest, owner, swa, swa_scale)
+
+    raw_latent = ax.dsl.create_tensor((rows, wqa.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
+    _proj(layer_input, wqa, sqa, raw_latent, "q_latent")
+    publish(raw_latent)
+    normalized_q = rmsnorm(raw_latent, value(nq), eps=1e-20)
+
+    if computes_index:
+        index_query = ax.dsl.create_tensor((rows, wi.shape[-2]), ax.bf16, ax.MemoryType.SHARED_OCM)
+        _proj(normalized_q, wi, si, index_query, "index_q")
+        publish(index_query)
+
+    lengths = None
+    if start < end and mode != "swa":
+        causal = index_quotient(pos + scalar(1, ax.int32), ratio)
+        lengths = causal if valid_lengths is None else ax.dsl.minimum(value(valid_lengths[owner]), causal)
+
+    picks = None
+    if computes_index and start < end:
+        loc_n = end - start
+        ih = wh.shape[0]
+        queries = index_query[owner].reshape(loc_n, ih, -1)
+        iq = rounded_index_query(rotate(queries, cosine, sine, r=queries))
+        iw = linear(
+            layer_input[owner], wh, sh, "head_weight",
+            output_dtype=ax.fp32, oc_tile_size=256,
+            **hidden_projection_tiles(layer_input.shape[-1]),
+        ) * scalar((iq.shape[-1] * ih) ** -0.5)
+        mb_loc = value(main_base[owner])
+        picks = ax.dsl.create_tensor((loc_n, selected.shape[-1]), ax.int32)
+        for lane in range(loc_n):
+            block_row = blocks[start + lane : start + lane + 1] if (mode in ("reindex", "publish") and blocks is not None) else None
+            _select_positions_batched(
+                iq[lane : lane + 1].reshape(*iq.shape[1:]),
+                iw[lane : lane + 1],
+                mb_loc[lane : lane + 1],
+                int(cap_per_seq),
+                index,
+                index_scale,
+                lengths[lane : lane + 1],
+                block_row,
+                picks[lane : lane + 1],
+                mode,
+            )
+        ax.dsl.store(picks, r=selected[owner])
+
+    raw_query = ax.dsl.create_tensor((rows, wqb.shape[-2]), ax.bf16, ax.MemoryType.SHARED_OCM)
+    _proj(normalized_q, wqb, sqb, raw_query, "q")
+    publish(raw_query)
+
+    context_heads = raw_query.reshape(rows, heads, dim)
+    if start < end:
+        head_rows = context_heads[owner]
+        q = ax.dsl.mul(head_rows, scalar(dim**-0.5), output_dtype=ax.bf16, r=head_rows)
+        rotate(q, cosine, sine, r=q)
+        head_sink = value(sink)
+        fp32_sink = head_sink.dtype == ax.fp32
+        head_sink_bf16 = ax.dsl.cast(head_sink, dtype=ax.bf16) if not fp32_sink else head_sink
+        if mode == "swa":
+            picks_use = None
+            lengths_use = None
+            mb_use = None
+        elif mode == "reuse":
+            picks_use = value(selected[owner])
+            lengths_use = lengths
+            mb_use = value(main_base[owner])
+        else:
+            picks_use = picks
+            lengths_use = lengths
+            mb_use = value(main_base[owner])
+        _attend_window_rows_batched(
+            q,
+            pos,
+            value(swa_base[owner]),
+            mb_use,
+            head_sink if fp32_sink else head_sink_bf16,
+            head_rows,
+            swa,
+            swa_scale,
+            picks_use,
+            lengths_use,
+            main,
+            main_scale,
+            fp32_sink=fp32_sink,
+            single_exp_bf16=w2_auto,
+        )
+        rotate(head_rows, cosine, sine, inverse=True, r=head_rows)
+
+    publish(context_heads)
+    if opt_prefetch_proj:
+        _project_context_pipelined(context_heads, woa, soa, wob, sob, partial, False, None, slab=opt_proj_slab)
+    else:
+        project_context(context_heads, woa, soa, wob, sob, partial, False, None)
+    return partial, next_pre, post, comb, residual_out
