@@ -335,24 +335,44 @@ def paged_attn_update(
     # query_rows]/FP32 -> normalizer.shape/normalizer.dtype.
     ax.dsl.add(scaled_previous_sum, block_sum, r=normalizer, output_dtype=normalizer.dtype)
 
-    weighted_values = ax.dsl.create_tensor((1, query_rows, head_dim), dtype=accumulator.dtype)
-    value_start = 0
-    for v_tile in v_tiles:
-        value_stop = value_start + v_tile.shape[1]
-        if v_tile.dtype == ax.fp8_e4m3:
-            ax.dsl.matmul(
-                probabilities.reshape(query_rows, kv_len),
-                v_tile,
-                w_scale=_kv_fp8_vscale(kv_len, v_tile.shape[1]),
-                r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
-            )
-        else:
-            ax.dsl.matmul(
-                probabilities.reshape(query_rows, kv_len),
-                v_tile,
-                r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
-            )
-        value_start = value_stop
+    probs_2d = probabilities.reshape(query_rows, kv_len)
+    if len(v_tiles) > 1 and v_tiles[0].shape[0] < kv_len and v_tiles[0].shape[1] == head_dim:
+        acc_wv = None
+        kv_off = 0
+        for v_tile in v_tiles:
+            kv_end = kv_off + v_tile.shape[0]
+            p_slice = probs_2d[:, kv_off:kv_end]
+            if v_tile.dtype == ax.fp8_e4m3:
+                part = ax.dsl.matmul(
+                    p_slice,
+                    v_tile,
+                    w_scale=_kv_fp8_vscale(v_tile.shape[0], v_tile.shape[1]),
+                    output_dtype=accumulator.dtype,
+                )
+            else:
+                part = ax.dsl.matmul(p_slice, v_tile, output_dtype=accumulator.dtype)
+            acc_wv = part if acc_wv is None else ax.dsl.add(acc_wv, part, output_dtype=accumulator.dtype)
+            kv_off = kv_end
+        weighted_values = acc_wv.reshape(1, query_rows, head_dim)
+    else:
+        weighted_values = ax.dsl.create_tensor((1, query_rows, head_dim), dtype=accumulator.dtype)
+        value_start = 0
+        for v_tile in v_tiles:
+            value_stop = value_start + v_tile.shape[1]
+            if v_tile.dtype == ax.fp8_e4m3:
+                ax.dsl.matmul(
+                    probs_2d,
+                    v_tile,
+                    w_scale=_kv_fp8_vscale(kv_len, v_tile.shape[1]),
+                    r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
+                )
+            else:
+                ax.dsl.matmul(
+                    probs_2d,
+                    v_tile,
+                    r=weighted_values[:, :, value_start:value_stop].reshape(query_rows, v_tile.shape[1]),
+                )
+            value_start = value_stop
 
     # mul: reshape result [1, query_rows, 1]/FP32, accumulator accumulator.shape/accumulator.dtype ->
     # broadcast([1, query_rows, 1], accumulator.shape)/FP32.
@@ -1096,61 +1116,174 @@ def paged_flash_attention_split_kv(
     max_state = ax.dsl.full((pair_rows, 1), dtype=q.dtype, fill_value=-3e38)
     normalizer = ax.dsl.zeros((1, pair_rows), dtype=ax.fp32)
     accumulator = ax.dsl.zeros((1, pair_rows, head_dim), dtype=q.dtype)
-    packed_workspace = ax.dsl.create_tensor(
-        (pair_rows, 1 + _KV_PAGE_SIZE + 1),
-        dtype=q.dtype,
-        name=f"splitkv_scores{slot_tag}",
-    )
-
-    def split_page_loop_body(
-        local_page,
-        paged_kv_cache,
-        paged_kv_indices,
-        page_start,
-        q_grp,
-        m_st,
-        n_st,
-        a_st,
-    ):
-        page_index = range_base + local_page * page_stride_t + first_page_t
-        physical_page = gather_rows(paged_kv_indices, page_start + page_index, dim=0, banks=banks)
-        k_page, v_page = _load_kv_head_page(paged_kv_cache, physical_page, kv_head_start, banks=banks)
-        tail_mask = _history_tail_mask(
-            page_index,
-            slot_positions,
-            page_size_scalar,
-            valid_kv_len,
-            _KV_PAGE_SIZE,
-            q.dtype,
+    _wide_kv = os.environ.get("AX_ATTN_WIDE_KV", "0") == "1"
+    if _wide_kv:
+        _W = 4
+        wide_workspace = ax.dsl.create_tensor(
+            (pair_rows, 1 + _W * _KV_PAGE_SIZE + 1),
+            dtype=q.dtype,
+            name=f"splitkv_wscores{slot_tag}",
         )
-        paged_attn_update(
+        packed_workspace = wide_workspace[:, : 1 + _KV_PAGE_SIZE + 1]
+        four_i32 = ax.dsl.full((1,), dtype=ax.int32, fill_value=_W)
+        # Keep the last local page in the tail loop so every page in the wide loop is guaranteed full (no tail_mask).
+        safe_full_pages = ax.dsl.maximum(ax.dsl.sub(local_page_count, one_i32, output_dtype=ax.int32), zero_i32)
+        wide_groups = ax.dsl.div(safe_full_pages, four_i32, output_dtype=ax.int32, output_rounding=1, high_precision=True)
+        wide_end = ax.dsl.mul(wide_groups, four_i32, output_dtype=ax.int32)
+
+        def split_wide_loop_body(
+            grp_idx,
+            paged_kv_cache,
+            paged_kv_indices,
+            page_start,
             q_grp,
-            (k_page,),
-            (v_page,),
             m_st,
             n_st,
             a_st,
-            packed_workspace,
-            tail_mask=tail_mask,
-        )
-        return (paged_kv_cache, paged_kv_indices, page_start, q_grp, m_st, n_st, a_st)
+        ):
+            base_lp = ax.dsl.mul(grp_idx, four_i32, output_dtype=ax.int32)
+            ks = []
+            vs = []
+            for wi in range(_W):
+                lp_i = base_lp if wi == 0 else ax.dsl.add(base_lp, ax.dsl.full((1,), ax.int32, wi), output_dtype=ax.int32)
+                pidx = range_base + lp_i * page_stride_t + first_page_t
+                phys = gather_rows(paged_kv_indices, page_start + pidx, dim=0, banks=banks)
+                kp, vp = _load_kv_head_page(paged_kv_cache, phys, kv_head_start, banks=banks)
+                ks.append(kp)
+                vs.append(vp)
+            paged_attn_update(
+                q_grp,
+                tuple(ks),
+                tuple(vs),
+                m_st,
+                n_st,
+                a_st,
+                wide_workspace,
+                tail_mask=None,
+            )
+            return (paged_kv_cache, paged_kv_indices, page_start, q_grp, m_st, n_st, a_st)
 
-    loop_res = ax.dsl.range(
-        ax.dsl.zeros((1,), dtype=ax.int32),
-        zero_i32,
-        local_page_count,
-        one_i32,
-        split_page_loop_body,
-        paged_kv_cache,
-        indices,
-        page_start,
-        pair_q_2d,
-        max_state,
-        normalizer,
-        accumulator,
-        unroll_factor=_PAGE_UNROLL_FACTOR,
-    )
-    max_state, normalizer, accumulator = loop_res[-3:]
+        def split_tail_loop_body(
+            local_page,
+            paged_kv_cache,
+            paged_kv_indices,
+            page_start,
+            q_grp,
+            m_st,
+            n_st,
+            a_st,
+        ):
+            page_index = range_base + local_page * page_stride_t + first_page_t
+            physical_page = gather_rows(paged_kv_indices, page_start + page_index, dim=0, banks=banks)
+            k_page, v_page = _load_kv_head_page(paged_kv_cache, physical_page, kv_head_start, banks=banks)
+            tail_mask = _history_tail_mask(
+                page_index,
+                slot_positions,
+                page_size_scalar,
+                valid_kv_len,
+                _KV_PAGE_SIZE,
+                q.dtype,
+            )
+            paged_attn_update(
+                q_grp,
+                (k_page,),
+                (v_page,),
+                m_st,
+                n_st,
+                a_st,
+                packed_workspace,
+                tail_mask=tail_mask,
+            )
+            return (paged_kv_cache, paged_kv_indices, page_start, q_grp, m_st, n_st, a_st)
+
+        w_res = ax.dsl.range(
+            ax.dsl.zeros((1,), dtype=ax.int32),
+            zero_i32,
+            wide_groups,
+            one_i32,
+            split_wide_loop_body,
+            paged_kv_cache,
+            indices,
+            page_start,
+            pair_q_2d,
+            max_state,
+            normalizer,
+            accumulator,
+            unroll_factor=2,
+        )
+        max_state, normalizer, accumulator = w_res[-3:]
+        t_res = ax.dsl.range(
+            ax.dsl.zeros((1,), dtype=ax.int32),
+            wide_end,
+            local_page_count,
+            one_i32,
+            split_tail_loop_body,
+            paged_kv_cache,
+            indices,
+            page_start,
+            pair_q_2d,
+            max_state,
+            normalizer,
+            accumulator,
+            unroll_factor=1,
+        )
+        max_state, normalizer, accumulator = t_res[-3:]
+    else:
+        packed_workspace = ax.dsl.create_tensor(
+            (pair_rows, 1 + _KV_PAGE_SIZE + 1),
+            dtype=q.dtype,
+            name=f"splitkv_scores{slot_tag}",
+        )
+
+        def split_page_loop_body(
+            local_page,
+            paged_kv_cache,
+            paged_kv_indices,
+            page_start,
+            q_grp,
+            m_st,
+            n_st,
+            a_st,
+        ):
+            page_index = range_base + local_page * page_stride_t + first_page_t
+            physical_page = gather_rows(paged_kv_indices, page_start + page_index, dim=0, banks=banks)
+            k_page, v_page = _load_kv_head_page(paged_kv_cache, physical_page, kv_head_start, banks=banks)
+            tail_mask = _history_tail_mask(
+                page_index,
+                slot_positions,
+                page_size_scalar,
+                valid_kv_len,
+                _KV_PAGE_SIZE,
+                q.dtype,
+            )
+            paged_attn_update(
+                q_grp,
+                (k_page,),
+                (v_page,),
+                m_st,
+                n_st,
+                a_st,
+                packed_workspace,
+                tail_mask=tail_mask,
+            )
+            return (paged_kv_cache, paged_kv_indices, page_start, q_grp, m_st, n_st, a_st)
+
+        loop_res = ax.dsl.range(
+            ax.dsl.zeros((1,), dtype=ax.int32),
+            zero_i32,
+            local_page_count,
+            one_i32,
+            split_page_loop_body,
+            paged_kv_cache,
+            indices,
+            page_start,
+            pair_q_2d,
+            max_state,
+            normalizer,
+            accumulator,
+            unroll_factor=_PAGE_UNROLL_FACTOR,
+        )
+        max_state, normalizer, accumulator = loop_res[-3:]
 
     # Cross-pair online-softmax LSE merge via contiguous [core_count, cores_per_kv, local_rows, ...] SHARED_OCM.
     shared_max = ax.dsl.create_tensor(

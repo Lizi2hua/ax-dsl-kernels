@@ -359,26 +359,41 @@ def gdn_verify_1blk_impl(
         exp_g_cum = ax.dsl.exp(g_cum, output_dtype=ax.fp32).reshape(value_heads_per_core, slot_tokens, 1)
 
         state_bf16 = ax.dsl.cast(state, dtype=ax.bf16)
-        b0_scaled = ax.dsl.mul(ax.dsl.matmul(k_h, state_bf16, output_dtype=ax.fp32), exp_g_cum, output_dtype=ax.fp32)
-        q0_scaled = ax.dsl.mul(ax.dsl.matmul(q_h, state_bf16, output_dtype=ax.fp32), exp_g_cum, output_dtype=ax.fp32)
+        _gdn_opt = os.environ.get("AX_VERIFY_GDN_OPT", "0") == "1"
+        if _gdn_opt:
+            kq_h = ax.dsl.concat(k_h, q_h, dim=1)
+            kq_st = ax.dsl.matmul(kq_h, state_bf16, output_dtype=ax.fp32)
+            b0_scaled = ax.dsl.mul(kq_st[:, :slot_tokens, :], exp_g_cum, output_dtype=ax.fp32)
+            q0_scaled = ax.dsl.mul(kq_st[:, slot_tokens:, :], exp_g_cum, output_dtype=ax.fp32)
+        else:
+            b0_scaled = ax.dsl.mul(ax.dsl.matmul(k_h, state_bf16, output_dtype=ax.fp32), exp_g_cum, output_dtype=ax.fp32)
+            q0_scaled = ax.dsl.mul(ax.dsl.matmul(q_h, state_bf16, output_dtype=ax.fp32), exp_g_cum, output_dtype=ax.fp32)
 
         g_diff = ax.dsl.sub(
             g_cum.reshape(value_heads_per_core, slot_tokens, 1),
             g_cum.reshape(value_heads_per_core, 1, slot_tokens),
             output_dtype=ax.fp32,
         )
-        m_decay = ax.dsl.mul(
-            ax.dsl.exp(ax.dsl.add(g_diff, ax.dsl.from_numpy(upper_neg_strict_np), output_dtype=ax.fp32), output_dtype=ax.fp32),
-            ax.dsl.from_numpy(strict_lower_np),
-            output_dtype=ax.fp32,
-        )
-        c_decay = ax.dsl.mul(
-            ax.dsl.exp(ax.dsl.add(g_diff, ax.dsl.from_numpy(upper_neg_lower_np), output_dtype=ax.fp32), output_dtype=ax.fp32),
-            ax.dsl.from_numpy(lower_np),
-            output_dtype=ax.fp32,
-        )
-        kk_mat = ax.dsl.matmul(k_h, k_h, transposed=True, output_dtype=ax.fp32)
-        qk_mat = ax.dsl.matmul(q_h, k_h, transposed=True, output_dtype=ax.fp32)
+        if _gdn_opt:
+            exp_g_lower = ax.dsl.exp(ax.dsl.add(g_diff, ax.dsl.from_numpy(upper_neg_lower_np), output_dtype=ax.fp32), output_dtype=ax.fp32)
+            m_decay = ax.dsl.mul(exp_g_lower, ax.dsl.from_numpy(strict_lower_np), output_dtype=ax.fp32)
+            c_decay = ax.dsl.mul(exp_g_lower, ax.dsl.from_numpy(lower_np), output_dtype=ax.fp32)
+            kqk_mat = ax.dsl.matmul(kq_h, k_h, transposed=True, output_dtype=ax.fp32)
+            kk_mat = kqk_mat[:, :slot_tokens, :]
+            qk_mat = kqk_mat[:, slot_tokens:, :]
+        else:
+            m_decay = ax.dsl.mul(
+                ax.dsl.exp(ax.dsl.add(g_diff, ax.dsl.from_numpy(upper_neg_strict_np), output_dtype=ax.fp32), output_dtype=ax.fp32),
+                ax.dsl.from_numpy(strict_lower_np),
+                output_dtype=ax.fp32,
+            )
+            c_decay = ax.dsl.mul(
+                ax.dsl.exp(ax.dsl.add(g_diff, ax.dsl.from_numpy(upper_neg_lower_np), output_dtype=ax.fp32), output_dtype=ax.fp32),
+                ax.dsl.from_numpy(lower_np),
+                output_dtype=ax.fp32,
+            )
+            kk_mat = ax.dsl.matmul(k_h, k_h, transposed=True, output_dtype=ax.fp32)
+            qk_mat = ax.dsl.matmul(q_h, k_h, transposed=True, output_dtype=ax.fp32)
         m_mat = ax.dsl.mul(kk_mat, m_decay, output_dtype=ax.fp32)
         c_mat = ax.dsl.mul(qk_mat, c_decay, output_dtype=ax.fp32)
 
@@ -394,7 +409,10 @@ def gdn_verify_1blk_impl(
             u_rows.append(ax.dsl.mul(rhs_t, beta_all[:, t : t + 1, :], output_dtype=ax.fp32))
 
         u_all = ax.dsl.concat(*u_rows, dim=1)
-        o_intra = small_matmul_fp32(c_mat, u_all)
+        if _gdn_opt:
+            o_intra = ax.dsl.matmul(ax.dsl.cast(c_mat, dtype=ax.bf16), ax.dsl.cast(u_all, dtype=ax.bf16), output_dtype=ax.fp32)
+        else:
+            o_intra = small_matmul_fp32(c_mat, u_all)
         o_h = ax.dsl.add(q0_scaled, o_intra, output_dtype=x.dtype)
         slot_outputs.append(ax.dsl.transpose(o_h, perm=(1, 0, 2)).reshape(1, slot_tokens, value_heads_per_core, value_dim))
 
@@ -449,7 +467,7 @@ def _verify_1blk_core(
     rows, hidden_size = x.shape
     slot_tokens = rows // num_slots
     core, cores = ax.program_id(0), ax.num_programs(0)
-    assert cores == 4 and rows == num_slots * 8 and hidden_size % cores == 0
+    assert cores == 4 and rows == num_slots * slot_tokens and slot_tokens in (8, 16) and hidden_size % cores == 0
     width = hidden_size // cores
     owned = slice(core * width, (core + 1) * width)
 
