@@ -41,6 +41,9 @@ def rmsnorm_gemm(
     core_id = ax.program_id(0)
     core_num = ax.num_programs(0)
     tile_m, tile_n, shared_m = tile_size
+    _env_tn = int(os.environ.get("AX_LM_HEAD_TILE_N", "0"))
+    if _env_tn > 0:
+        tile_n = _env_tn
     if a.shape[-1] % core_num != 0:
         raise ValueError(f"hidden size {a.shape[-1]} must be divisible by core_num={core_num}")
     shared_mem_type = ax.MemoryType.SHARED_OCM

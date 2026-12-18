@@ -23,7 +23,7 @@ from scripts.build_mixed_decode import build_256k_multislot_metadata
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["apply", "1x8", "2x8", "4x8", "4x8_fp32", "1x8_full", "2x8_full", "1x8_full_fp32", "2x8_full_fp32"])
+    ap.add_argument("--mode", required=True, choices=["apply", "apply_t16_fp32", "1x8", "2x8", "4x8", "4x8_fp32", "1x8_full", "2x8_full", "1x8_full_fp32", "2x8_full_fp32", "1x16_fp32", "1x16_full_fp32"])
     ap.add_argument("--max-slots", type=int, default=16)
     ap.add_argument("--pages", type=int, default=1024)
     ap.add_argument("--out", default=f"{ROOT}/out")
@@ -37,20 +37,24 @@ def main():
     GDN_L, L = NB * 3, NB * 4
     t0 = time.time()
 
-    if args.mode == "apply":
+    if args.mode in ("apply", "apply_t16_fp32"):
+        app_T = 16 if args.mode == "apply_t16_fp32" else T
+        app_u_dt = torch.float32 if args.mode == "apply_t16_fp32" else torch.bfloat16
         compiled = gdn_apply_t8_bf16[4, 4].compile(
             torch.empty((GDN_L, 1, VH, KD, VD), dtype=torch.float32),
-            torch.empty((GDN_L, T, VH, VD), dtype=torch.bfloat16),
-            torch.empty((GDN_L, T, VH, KD), dtype=torch.bfloat16),
-            torch.empty((GDN_L, T, VH), dtype=torch.float32),
+            torch.empty((GDN_L, app_T, VH, VD), dtype=app_u_dt),
+            torch.empty((GDN_L, app_T, VH, KD), dtype=torch.bfloat16),
+            torch.empty((GDN_L, app_T, VH), dtype=torch.float32),
             torch.zeros((1,), dtype=torch.int32),
             torch.empty((GDN_L, 1, VH, KD, VD), dtype=torch.float32),
         )
-        dst = out_dir / "qwen36_gdn_apply_t8_bf16.axmodel"
+        dst = out_dir / ("qwen36_gdn_apply_t16_fp32.axmodel" if args.mode == "apply_t16_fp32" else "qwen36_gdn_apply_t8_bf16.axmodel")
     else:
         is_full = "_full" in args.mode
         is_fp32_u = args.mode.endswith("_fp32")
-        S = {"1x8": 1, "2x8": 2, "4x8": 4, "4x8_fp32": 4, "1x8_full": 1, "2x8_full": 2, "1x8_full_fp32": 1, "2x8_full_fp32": 2}[args.mode]
+        if args.mode in ("1x16_fp32", "1x16_full_fp32"):
+            T = 16
+        S = {"1x8": 1, "2x8": 2, "4x8": 4, "4x8_fp32": 4, "1x8_full": 1, "2x8_full": 2, "1x8_full_fp32": 1, "2x8_full_fp32": 2, "1x16_fp32": 1, "1x16_full_fp32": 1}[args.mode]
         ROWS = S * T
         layout, banks = build_256k_multislot_metadata(nb=NB, max_slots=args.max_slots, pages=args.pages)
         if not is_full:
@@ -100,7 +104,7 @@ def main():
             **banks,
         )
         tag = ("full_fp32" if is_fp32_u else "bf16") if is_full else ("1blk_fp32" if is_fp32_u else "1blk_bf16")
-        dst = out_dir / f"qwen36_verify_dflash_{S}x8_{tag}_s{args.max_slots}_256k_fp8kv.axmodel"
+        dst = out_dir / f"qwen36_verify_dflash_{S}x{T}_{tag}_s{args.max_slots}_256k_fp8kv.axmodel"
 
     shutil.copy2(str(compiled), dst)
     print(f"Built {dst} ({dst.stat().st_size / 1e6:.2f} MB) in {time.time() - t0:.1f}s", flush=True)
