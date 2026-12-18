@@ -12,6 +12,7 @@ placeholder weights of the real shapes from `Babelfish-30B-A3B/config.json`.
   - 128 experts, top-8, `moe_intermediate_size=768`, `norm_topk_prob=True`
   - Interleaved M-RoPE (`[24, 20, 20]`, `rope_theta=1000000`), `vocab_size=152064`
   - Per-layer paged BF16 KV pools (`g<i>_kv<j>`), sized at runtime from `-c`
+  - On-chip argmax (`head_ids`, `head_top_vals`) across `prefill`, `prefill.short`, `decode`, and `decode.batch`
 - **Audio tower (`qwen3_asr`, role `audio.enc`)**:
   - 128 mel bins, 3x Conv2D (`downsample_hidden_size=480`), `conv_out` (no bias), `n_window=50`
   - 32 encoder layers, `d_model=1280`, 20 heads (`head_dim=64`), `ffn_dim=5120`, `output_dim=2048`
@@ -19,12 +20,13 @@ placeholder weights of the real shapes from `Babelfish-30B-A3B/config.json`.
 
 ## Roles & Artifacts
 
-| Role | File | Adapter in `llama.cpp` |
-|---|---|---|
-| `prefill` | `babelfish_prefill4096.axmodel` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
-| `decode` | `babelfish_decode1.axmodel` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
-| `decode.batch` | `babelfish_batch_decode8.axmodel` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
-| `audio.enc` | `babelfish_audio_enc.axmodel` | `ggml/src/ggml-axera/models/qwen3_asr/qwen3_asr.cpp` |
+| Role | File | Geometry | Adapter in `llama.cpp` |
+|---|---|---|---|
+| `prefill` | `babelfish_prefill4096.axmodel` | 6L reused, `rows=4096`, `head_rows=256` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
+| `prefill.short` | `babelfish_prefill256.axmodel` | 6L reused, `rows=256`, `head_rows=1` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
+| `decode` | `babelfish_decode1.axmodel` | 48L fused, `rows=1`, on-chip `head_ids`/`head_top_vals` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
+| `decode.batch` | `babelfish_batch_decode8.axmodel` | 48L fused, `rows=8`, on-chip `head_ids`/`head_top_vals` | `ggml/src/ggml-axera/models/moe_gqa/moe_gqa.cpp` |
+| `audio.enc` | `babelfish_audio_enc.axmodel` | 32L fused audio encoder (`n=8` chunks) | `ggml/src/ggml-axera/models/qwen3_asr/qwen3_asr.cpp` |
 
 ## Build (Random Weights, No Real Checkpoint Required)
 
@@ -43,3 +45,5 @@ python models/babelfish_30b_a3b/build_axmodels.py \
 python models/babelfish_30b_a3b/make_manifest.py \
   models/babelfish_30b_a3b/output
 ```
+
+> Use `--target prefill|prefill256|decode|batch_decode|audio` to compile an individual kernel.

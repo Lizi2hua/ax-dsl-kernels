@@ -8,3 +8,5 @@ cache/
 *.f32
 *.log
 *.tar
+output/
+output_*/

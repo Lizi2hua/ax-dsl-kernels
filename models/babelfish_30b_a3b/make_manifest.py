@@ -9,6 +9,7 @@ import onnx
 
 ROLES = {
     "prefill": "{prefix}_prefill4096.axmodel",
+    "prefill.short": "{prefix}_prefill256.axmodel",
     "decode": "{prefix}_decode1.axmodel",
     "decode.batch": "{prefix}_batch_decode8.axmodel",
     "audio.enc": "{prefix}_audio_enc.axmodel",
@@ -69,7 +70,7 @@ def main() -> None:
         "kernels": kernels,
     }
     out_path = args.kernel_dir / "manifest.json"
-    out_path.write_text(json.dumps(manifest, indent=1) + "\n")
+    out_path.write_text(json.dumps(manifest, indent=2) + "\n")
     for role, value in kernels.items():
         print(role, value["file"], len(value["in"]), len(value["out"]))
 

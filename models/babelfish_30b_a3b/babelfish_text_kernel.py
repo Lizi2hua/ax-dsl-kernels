@@ -43,8 +43,6 @@ from ax_kernels.models.weights import block_arguments, block_layer, block_stages
 from ax_kernels.moe.m_qwen3 import moe_experts
 from ax_kernels.utils.mixed_kernel_helper import select_scatter_add
 
-TOPK = 1024
-TOPK_CHUNKS = 32
 ARGMAX_VOCAB_ALIGN = 65536
 
 
@@ -95,8 +93,8 @@ def prefixed_group_arguments(layers, prefix: str):
     return pickle.dumps(new_layout, protocol=5), prefixed_tensors
 
 
-def _argmax_rows(logits, output_ids):
-    """4-core vocabulary ArgMax over [M, V] FP32 logits -> [M] INT32 token IDs."""
+def _argmax_rows(logits, output_ids, output_vals=None):
+    """4-core vocabulary ArgMax over [M, V] FP32 logits -> [M] INT32 IDs & optional [M] FP32 values."""
     core_id = ax.program_id(0)
     core_num = ax.num_programs(0)
     assert core_num == 4
@@ -137,47 +135,14 @@ def _argmax_rows(logits, output_ids):
             result = ax.dsl.gather(shared_idxs, winner, dim=1).reshape(rm)
             result = ax.dsl.clip(result, min=0, max=max_id)
             ax.dsl.store(r=output_ids[r_slice], x=result)
+            if output_vals is not None:
+                win_val = ax.dsl.gather(shared_vals, winner, dim=1).reshape(rm)
+                ax.dsl.store(r=output_vals[r_slice], x=win_val)
     axd.pub(output_ids)
     axd.sub(output_ids)
-
-
-def _topk_chunks(logits, values, ids, vmax, sumexp):
-    """Chunked exact top-K over one row of logits (vocab=152064 -> 32 chunks x 4752)."""
-    vocab = logits.shape[1]
-    k = TOPK
-    ch = TOPK_CHUNKS
-    cw = vocab // ch
-    assert vocab % ch == 0 and cw >= k
-    cand_v = ax.dsl.create_tensor((1, ch * k), ax.fp32, ax.MemoryType.OCM, name="head_cand_v")
-    cand_i = ax.dsl.create_tensor((1, ch * k), ax.int32, ax.MemoryType.OCM, name="head_cand_i")
-    cmin = ax.dsl.create_tensor((1, ch), ax.fp32, ax.MemoryType.OCM, name="head_chunk_min")
-    csum = ax.dsl.create_tensor((1, ch), ax.fp32, ax.MemoryType.OCM, name="head_chunk_sum")
-    for c in range(ch):
-        tile = ax.dsl.load(logits[:, c * cw : (c + 1) * cw])
-        ax.dsl.topk(
-            tile, k=k, dim=-1,
-            r_values=cand_v[:, c * k : (c + 1) * k],
-            r_indices=cand_i[:, c * k : (c + 1) * k],
-        )
-        ax.dsl.add(
-            cand_i[:, c * k : (c + 1) * k],
-            ax.dsl.full((1, 1), ax.int32, c * cw),
-            r=cand_i[:, c * k : (c + 1) * k],
-        )
-        cmax = ax.dsl.max(tile, dim=-1, keepdim=True)
-        ax.dsl.max(cmax, dim=-1, keepdim=True, r=cmin[:, c : c + 1])
-        ex = ax.dsl.exp(ax.dsl.sub(tile, cmax, output_dtype=ax.fp32), output_dtype=ax.fp32)
-        ax.dsl.sum(ex, dim=-1, keepdim=True, r=csum[:, c : c + 1])
-    ax.dsl.store(cand_v, r=values)
-    ax.dsl.store(cand_i, r=ids)
-    gmax = ax.dsl.max(cmin, dim=-1, keepdim=True)
-    ax.dsl.store(gmax.reshape(1), r=vmax)
-    acc = ax.dsl.zeros((1, 1), ax.fp32)
-    for c in range(ch):
-        scale = ax.dsl.exp(ax.dsl.sub(cmin[:, c : c + 1], gmax, output_dtype=ax.fp32), output_dtype=ax.fp32)
-        acc = ax.dsl.add(acc, ax.dsl.mul(csum[:, c : c + 1], scale, output_dtype=ax.fp32), output_dtype=ax.fp32)
-    ax.dsl.store(acc.reshape(1), r=sumexp)
-    return values, ids, vmax, sumexp
+    if output_vals is not None:
+        axd.pub(output_vals)
+        axd.sub(output_vals)
 
 
 def _attention(
@@ -237,10 +202,7 @@ def _forward_babelfish_impl(
     head_run,
     head_logits,
     head_ids,
-    head_topk_v,
-    head_topk_i,
-    head_vmax,
-    head_sumexp,
+    head_top_vals,
     cos,
     sin,
     layouts,
@@ -302,16 +264,9 @@ def _forward_babelfish_impl(
         )
         axd.pub(head_logits)
         axd.sub(head_logits)
-        _argmax_rows(head_logits, head_ids)
-        _topk_chunks(
-            head_logits[hr - 1 : hr],
-            head_topk_v[0:1],
-            head_topk_i[0:1],
-            head_vmax[0:1],
-            head_sumexp[0:1],
-        )
+        _argmax_rows(head_logits, head_ids, head_top_vals)
 
-    if rows == 1:
+    if len(layouts) == 1:
         head_index = ax.dsl.zeros((1,), ax.int32)
         head_state = ax.dsl.zeros((1,), ax.int32)
         head_stop = ax.dsl.load(head_run)
@@ -343,8 +298,7 @@ def create_babelfish_kernel(
     fixed = [
         "x", "position_ids", "indptr", "indices", "last_page_len", "cache_location",
         "output", "head_x", "head_rows", "head_run", "head_logits", "head_ids",
-        "head_topk_v", "head_topk_i", "head_vmax", "head_sumexp",
-        "cos", "sin", "layouts", "valid_tokens=None",
+        "head_top_vals", "cos", "sin", "layouts", "valid_tokens=None",
     ]
     kw_params = [f"    {n}=None," for n in weight_names]
     kw_dict = [f'        "{n}": {n},' for n in weight_names]
@@ -362,8 +316,7 @@ def create_babelfish_kernel(
         "    output = _forward_babelfish_impl(",
         "        x, position_ids, indptr, indices, last_page_len, cache_location,",
         "        output, head_x, head_rows, head_run, head_logits, head_ids,",
-        "        head_topk_v, head_topk_i, head_vmax, head_sumexp,",
-        "        cos, sin, layouts, valid_tokens, _weights,",
+        "        head_top_vals, cos, sin, layouts, valid_tokens, _weights,",
         "    )",
         "    return output",
         "",
@@ -842,6 +795,8 @@ def _forward_babelfish_batch_decode_impl(
     cache_location,
     output,
     head_logits,
+    head_ids,
+    head_top_vals,
     cos,
     sin,
     layouts,
@@ -920,6 +875,7 @@ def _forward_babelfish_batch_decode_impl(
     )
     axd.pub(head_logits)
     axd.sub(head_logits)
+    _argmax_rows(head_logits, head_ids, head_top_vals)
     return output
 
 
@@ -937,7 +893,8 @@ def create_babelfish_batch_decode_kernel(
     wrapper_dir.mkdir(parents=True, exist_ok=True)
     fixed = [
         "x", "request_count", "indptr", "indices", "valid_kv_len",
-        "cache_location", "output", "head_logits", "cos", "sin", "layouts",
+        "cache_location", "output", "head_logits", "head_ids", "head_top_vals",
+        "cos", "sin", "layouts",
     ]
     kw_params = [f"    {n}=None," for n in weight_names]
     kw_dict = [f'        "{n}": {n},' for n in weight_names]
@@ -954,7 +911,8 @@ def create_babelfish_batch_decode_kernel(
         "    }",
         "    output = _forward_babelfish_batch_decode_impl(",
         "        x, request_count, indptr, indices, valid_kv_len,",
-        "        cache_location, output, head_logits, cos, sin, layouts, _weights,",
+        "        cache_location, output, head_logits, head_ids, head_top_vals,",
+        "        cos, sin, layouts, _weights,",
         "    )",
         "    return output",
         "",
