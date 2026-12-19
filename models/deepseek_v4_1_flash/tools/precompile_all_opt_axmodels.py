@@ -75,19 +75,28 @@ def _make_attn_weights(layer: int, dev: str, *, prefill_2d: bool = False, precis
     w["nq"] = torch.ones(1280, dtype=torch.bfloat16, device=dev)
     w["nkv"] = torch.ones(512, dtype=torch.bfloat16, device=dev)
 
-    if precision == "native":
+    if precision in ("native", "hybrid4"):
         w["hc"] = torch.zeros((24, 20480), dtype=torch.bfloat16, device=dev)
         w["hc_scale"] = None
         w["sink"] = torch.zeros(64, dtype=torch.float32, device=dev)
         w["wqa"], w["sqa"] = _make_mxfp8((1280, 5120), dev)
         w["wkv"], w["skv"] = _make_mxfp8((512, 5120), dev)
-        w["woa"], w["soa"] = _make_mxfp8((8192, 4096), dev)
-        if desc.mode == "swa" or prefill_2d:
-            w["wqb"], w["sqb"] = _make_mxfp8((32768, 1280), dev)
-            w["wob"], w["sob"] = _make_mxfp8((5120, 8192), dev)
+        if precision == "hybrid4":
+            w["woa"], w["soa"] = _make_mxfp4((8192, 2048), dev)
+            if desc.mode == "swa" or prefill_2d:
+                w["wqb"], w["sqb"] = _make_mxfp4((32768, 640), dev)
+                w["wob"], w["sob"] = _make_mxfp4((5120, 4096), dev)
+            else:
+                w["wqb"], w["sqb"] = _make_mxfp4((2, 32768, 320), dev)
+                w["wob"], w["sob"] = _make_mxfp4((8, 5120, 512), dev)
         else:
-            w["wqb"], w["sqb"] = _make_mxfp8((4, 32768, 320), dev)
-            w["wob"], w["sob"] = _make_mxfp8((16, 5120, 512), dev)
+            w["woa"], w["soa"] = _make_mxfp8((8192, 4096), dev)
+            if desc.mode == "swa" or prefill_2d:
+                w["wqb"], w["sqb"] = _make_mxfp8((32768, 1280), dev)
+                w["wob"], w["sob"] = _make_mxfp8((5120, 8192), dev)
+            else:
+                w["wqb"], w["sqb"] = _make_mxfp8((4, 32768, 320), dev)
+                w["wob"], w["sob"] = _make_mxfp8((16, 5120, 512), dev)
         if desc.mode in ("full", "publish"):
             w["wc"], w["sc"] = _make_mxfp8((512, 5120), dev)
             w["nc"] = torch.ones(512, dtype=torch.bfloat16, device=dev)
@@ -140,12 +149,16 @@ def _make_moe_weights(dev: str, *, n_hot: int = 0, rows: int = 4, precision: str
         "norm": torch.ones(5120, dtype=torch.bfloat16, device=dev),
         "bias": torch.zeros(384, dtype=torch.float32, device=dev),
     }
-    if precision == "native":
+    if precision in ("native", "hybrid4"):
         w["hc"] = torch.zeros((24, 20480), dtype=torch.bfloat16, device=dev)
         w["hc_scale"] = None
         w["router_bf16"] = torch.zeros((384, 5120), dtype=torch.bfloat16, device=dev)
-        w["router_shared_gate_up"], w["router_shared_scale"] = _make_mxfp8((4, 5, 288, 1024), dev)
-        w["shared_down"], w["shared_down_scale"] = _make_mxfp8((5120, 576), dev)
+        if precision == "hybrid4":
+            w["router_shared_gate_up"], w["router_shared_scale"] = _make_mxfp4((4, 5, 288, 512), dev)
+            w["shared_down"], w["shared_down_scale"] = _make_mxfp4((5120, 288), dev)
+        else:
+            w["router_shared_gate_up"], w["router_shared_scale"] = _make_mxfp8((4, 5, 288, 1024), dev)
+            w["shared_down"], w["shared_down_scale"] = _make_mxfp8((5120, 576), dev)
     else:
         w["hc"], w["hc_scale"] = _make_mxfp4((24, 10240), dev)
         w["router_shared_gate_up"], w["router_shared_scale"] = _make_mxfp4((4, 5, 384, 512), dev)
