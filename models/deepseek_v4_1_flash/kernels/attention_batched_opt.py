@@ -29,6 +29,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.attention import (
 from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import (
     BYTE_INDEX_TILE,
     INDEX_TILE,
+    _merge_scores,
     _ordered_ids,
     prefix_ids,
     ring_slots,
@@ -131,12 +132,69 @@ def _select_positions_batched(
         _ordered_ids(out_ids, selected)
         return
 
-    # General tiled fallback for cap > 8192 (unreachable at ctx=4096, kept for safety)
-    ids = ax.dsl.from_numpy(np.arange(tile, dtype=np.int32))
-    scores = _score_tile_batched(q, weights, base_offset, index, ks, ids, valid_ids(ids, length))
-    _, order = ax.dsl.topk(scores, k=k)
-    out_ids = ax.dsl.where(valid_ids(order, length), order, scalar(-1, ax.int32))
-    _ordered_ids(out_ids, selected)
+    # Exact dynamic multi-tile indexer for cap > 8192 (16K..256K; scans only active tiles!)
+    one, zero = scalar(1, ax.int32), scalar(0, ax.int32)
+    if mode == "reindex" and blocks is not None:
+        max_blks = scalar((capacity + 7) // 8, ax.int32)
+        blocks_to_scan = ax.dsl.minimum(max_blks, index_quotient(length + scalar(7, ax.int32), 8))
+        count = blocks_to_scan * scalar(8, ax.int32)
+    else:
+        count = length
+    tiles = ax.dsl.maximum(one, index_quotient(count + scalar(tile - 1, ax.int32), tile))
+    positions = ax.dsl.from_numpy(np.arange(tile, dtype=np.int32))
+    inputs = (q, weights, base_offset, index, ks, length, positions)
+    if mode == "reindex":
+        inputs += (value(blocks).reshape(-1), count)
+    widths = (k, bk) if rank_blocks else (k,)
+    initial = tuple(
+        t
+        for width in widths
+        for t in (
+            ax.dsl.full((1, width), ax.bf16, fill_value=-3e38),
+            ax.dsl.full((1, width), ax.int32, fill_value=-1),
+        )
+    )
+
+    def tile_body(it, *state):
+        query, head_weight, base_off, cache, scales, live_len, offsets = state[:7]
+        start = it * scalar(tile, ax.int32)
+        ids_t = offsets + start
+        base = ids_t[:1]
+        if mode == "reindex":
+            block_table, n_lim = state[7:9]
+            ordinals = index_quotient(base, 8) + ax.dsl.from_numpy(np.arange(tile // 8, dtype=np.int32))
+            safe = ax.dsl.minimum(ordinals, scalar(block_table.shape[-1] - 1, ax.int32))
+            group = ax.dsl.index_select(block_table, safe, dim=0)
+            lanes_8 = ax.dsl.from_numpy(np.arange(8, dtype=np.int32)).reshape(1, 8)
+            logical = (group.reshape(-1, 1) * scalar(8, ax.int32) + lanes_8).reshape(tile)
+            valid = ax.dsl.mul(valid_ids(ids_t, n_lim), valid_ids(logical, live_len), output_dtype=ax.uint8)
+            ids_t = logical
+        else:
+            valid = valid_ids(ids_t, live_len)
+        score = _score_tile_batched(query, head_weight, base_off, cache, scales, ids_t, valid)
+        ids_m = ax.dsl.where(valid, ids_t, scalar(-1, ax.int32)).reshape(1, tile)
+        old = state[len(inputs) :]
+        result = _merge_scores(
+            *old[:2],
+            score,
+            ids_m,
+            partition=(k == 512 and tile >= 4096),
+        )
+        if rank_blocks:
+            ordinal = index_quotient(base, 8) + ax.dsl.from_numpy(np.arange(tile // 8, dtype=np.int32))
+            newest = index_quotient(live_len - scalar(1, ax.int32), 8)
+            live = valid_ids(ordinal, newest + scalar(1, ax.int32))
+            last = ax.dsl.mul(
+                live, ax.dsl.clip(ordinal - newest + scalar(1, ax.int32), min=0, max=1), output_dtype=ax.uint8
+            )
+            bs = ax.dsl.where(last, scalar(3e38, ax.bf16), ax.dsl.max(score.reshape(-1, 8), dim=-1))
+            bi = ax.dsl.where(live, ordinal, scalar(-1, ax.int32))
+            result += _merge_scores(*old[2:], bs.reshape(1, -1), bi.reshape(1, -1))
+        return (*state[: len(inputs)], *result)
+
+    res = ax.dsl.range(scalar(0, ax.int32), zero, tiles, one, tile_body, *inputs, *initial)[len(inputs) :]
+    for group_idx in range(len(widths)):
+        _ordered_ids(res[2 * group_idx + 1], blocks if group_idx else selected)
 
 
 def _append_source_batched(

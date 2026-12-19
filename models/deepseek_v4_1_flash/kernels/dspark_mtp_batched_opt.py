@@ -66,7 +66,7 @@ def dspark_mtp_attn_batched_c4(
     n_seqs, win_len, _ = window_kv.shape
     core = ax.program_id(0)
     assert ax.num_programs(0) == 4
-    assert rows == 32 and n_seqs == 4 and win_len == 128 and head_dim == 512 and heads == 64
+    assert rows == 32 and n_seqs == 4 and win_len == 128 and head_dim == 512 and heads in (16, 64)
 
     x = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     previous = (prev_branch, prev_post, prev_comb, residual_out) if prev_branch is not None else None
@@ -177,7 +177,7 @@ def dspark_mtp_attn_batched8_c4(
     n_seqs, win_len, _ = window_kv.shape
     core = ax.program_id(0)
     assert ax.num_programs(0) == 4
-    assert rows == 64 and n_seqs == 8 and win_len == 128 and head_dim == 512 and heads == 64
+    assert rows == 64 and n_seqs == 8 and win_len == 128 and head_dim == 512 and heads in (16, 64)
 
     x = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
     previous = (prev_branch, prev_post, prev_comb, residual_out) if prev_branch is not None else None
