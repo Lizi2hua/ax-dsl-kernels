@@ -389,3 +389,125 @@ def dspark_main_proj_t64_c4(
             yn = rmsnorm(y_shared[t_sl], norm_v, eps=1e-20)
             ax.dsl.store(yn, r=out_main_x[g_sl])
     return out_main_x
+
+
+def dspark_mtp_attn_batched_m5(
+    residual, incoming_pre, cos, sin, window_kv, window_valid,
+    hc, hc_scale, base, gain, norm,
+    wqa, sqa, nq, wqb, sqb, wkv, skv, nkv, woa, soa, wob, sob, sink,
+    partial, post, comb, next_pre,
+    prev_branch=None, prev_post=None, prev_comb=None, residual_out=None,
+):
+    """Exact 5-row-per-request batched DSpark MTP attention (C=4 T=20, C=8 T=40; zero padding)."""
+    rows, _, hidden = residual.shape
+    heads = sink.shape[0]
+    head_dim = wkv.shape[0]
+    n_seqs, win_len, _ = window_kv.shape
+    core = ax.program_id(0)
+    assert ax.num_programs(0) == 4
+    rows_per_seq = rows // n_seqs
+    assert rows_per_seq == 5 and n_seqs in (4, 8) and win_len == 128 and head_dim == 512 and heads in (16, 64)
+    seqs_per_core = n_seqs // 4
+
+    x = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+    previous = (prev_branch, prev_post, prev_comb, residual_out) if prev_branch is not None else None
+    begin_branch(residual, incoming_pre, hc, hc_scale, base, gain, norm, x, next_pre, post, comb, previous=previous)
+    publish(x)
+
+    q_latent = ax.dsl.create_tensor((rows, wqa.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
+    kv_new = ax.dsl.create_tensor((rows, head_dim), ax.bf16, ax.MemoryType.SHARED_OCM)
+    distributed_projection(x, wqa, sqa, q_latent, "wqa")
+    distributed_projection(x, wkv, skv, kv_new, "wkv")
+    publish(q_latent, kv_new)
+
+    for sub in range(seqs_per_core):
+        seq_id = core * seqs_per_core + sub
+        seq_sl = slice(seq_id * rows_per_seq, (seq_id + 1) * rows_per_seq)
+        c_loc = value(cos[seq_sl])
+        s_loc = value(sin[seq_sl])
+        rmsnorm(q_latent[seq_sl], value(nq), eps=1e-20, r=q_latent[seq_sl])
+        kv_n = rmsnorm(kv_new[seq_sl], value(nkv), eps=1e-20)
+        rotate(kv_n, c_loc, s_loc, r=kv_new[seq_sl])
+    publish(q_latent, kv_new)
+
+    raw_query = ax.dsl.create_tensor((rows, wqb.shape[0]), ax.bf16, ax.MemoryType.SHARED_OCM)
+    distributed_projection(q_latent, wqb, sqb, raw_query, "wqb")
+    publish(raw_query)
+
+    total_keys = 144
+    pad_keys = total_keys - win_len - rows_per_seq
+    assert pad_keys == 11
+    context_heads = raw_query.reshape(rows, heads, head_dim)
+    head_sink = value(sink)
+    new_val = ax.dsl.from_numpy(np.ones((rows_per_seq,), dtype=np.uint8))
+    pad_val = ax.dsl.full((pad_keys,), ax.uint8, fill_value=0)
+    pad_kv = ax.dsl.full((pad_keys, head_dim), ax.bf16, fill_value=0.0)
+
+    for sub in range(seqs_per_core):
+        seq_id = core * seqs_per_core + sub
+        seq_sl = slice(seq_id * rows_per_seq, (seq_id + 1) * rows_per_seq)
+        c_loc = value(cos[seq_sl])
+        s_loc = value(sin[seq_sl])
+        head_rows = context_heads[seq_sl]
+        q = ax.dsl.mul(head_rows, scalar(head_dim**-0.5), output_dtype=ax.bf16, r=head_rows)
+        rotate(q, c_loc, s_loc, r=q)
+
+        w_kv_loc = ax.dsl.load(window_kv[seq_id : seq_id + 1]).reshape(win_len, head_dim)
+        new_kv_loc = ax.dsl.create_tensor((rows_per_seq, head_dim), ax.bf16)
+        ax.dsl.move(kv_new[seq_sl], r=new_kv_loc)
+        source = ax.dsl.concat(w_kv_loc, new_kv_loc, pad_kv, dim=0)
+
+        w_val_loc = ax.dsl.load(window_valid[seq_id : seq_id + 1]).reshape(win_len)
+        valid_1d = ax.dsl.concat(w_val_loc, new_val, pad_val, dim=0)
+        valid_2d = ax.dsl.expand(valid_1d.reshape(1, total_keys), shape=(rows_per_seq, total_keys))
+
+        _sparse_context_fp32(q, source, valid_2d, head_sink, r=head_rows)
+        rotate(head_rows, c_loc, s_loc, inverse=True, r=head_rows)
+
+    publish(context_heads)
+    project_context(context_heads, woa, soa, wob, sob, partial, False, None)
+    return partial, next_pre, post, comb, residual_out
+
+
+def dspark_mtp_moe_batched_m5(
+    residual, incoming_pre, valid, hc, hc_scale, base, gain, norm,
+    router_bf16, bias, router_shared_gate_up, router_shared_scale,
+    shared_down, shared_down_scale, expert_gate_up, expert_gate_up_scale,
+    expert_down, expert_down_scale, partial, post, comb, next_pre,
+    rank: int, top_k: int = 3, prev_branch=None, prev_post=None, prev_comb=None, residual_out=None,
+):
+    """Exact 5-row-per-request batched DSpark MTP MoE (C=4 T=20, C=8 T=40)."""
+    from models.deepseek_v4_1_flash.kernels.moe_opt import (
+        _route_and_init_accumulator_verify_opt,
+        _verify_mhc_input_bf16,
+        routed_batched_verify,
+    )
+
+    rows, _, hidden = residual.shape
+    core = ax.program_id(0)
+    assert ax.num_programs(0) == 4 and rows in (20, 40, 64) and hc_scale is None
+    owner = token_slice(core, 4, rows)
+    columns = token_slice(core, 4, hidden)
+    previous = (prev_branch, prev_post, prev_comb, residual_out)
+
+    x, local_post, local_comb, finish = _verify_mhc_input_bf16(
+        residual, incoming_pre, hc, base, gain, norm, next_pre, owner, previous
+    )
+    finish()
+    ax.dsl.store(local_post, r=post[owner])
+    ax.dsl.store(local_comb, r=comb[owner])
+
+    shared_down_weights = (shared_down[columns], shared_down_scale[columns])
+    ids, probs, accumulator = _route_and_init_accumulator_verify_opt(
+        x, valid, router_shared_gate_up, router_shared_scale, bias,
+        shared_down_weights, columns, top_k=top_k, router_bf16=router_bf16,
+    )
+    total = routed_batched_verify(
+        x, ids, probs,
+        (expert_gate_up, expert_gate_up_scale),
+        (expert_down, expert_down_scale),
+        accumulator, rank, finish=None, finish_outputs=(), opt_merge_down_spans=True,
+    )
+    ax.dsl.store(total[:rows], r=partial[:, columns])
+    return partial, next_pre, post, comb
+

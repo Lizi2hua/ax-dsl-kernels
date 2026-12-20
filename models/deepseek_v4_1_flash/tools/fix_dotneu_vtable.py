@@ -109,73 +109,79 @@ def verify_dc_vtable(neu: bytes) -> None:
         vsz, tsz = struct.unpack_from('<HH', neu, vt)
         assert tsz >= 12, f'DC tbl_sz={tsz} < 12!'
 
-patch_files = sorted(BUNDLE.glob('*.axmodel.patch_table.txt'))
-print(f'Found {len(patch_files)} NeuLink models to re-serialize...')
-assert len(patch_files) == 184, f'Expected 184, got {len(patch_files)}'
 
-fixed_cnt = 0
-for pt_path in patch_files:
-    ax_path = BUNDLE / pt_path.name[:-len('.patch_table.txt')]
-    old_raw = ax_path.read_bytes()
-    old_neu = extract_neu(ax_path)
-    old_mc = get_nl_mcode_bytes(old_neu)
+def main() -> None:
+    patch_files = sorted(BUNDLE.glob('*.axmodel.patch_table.txt'))
+    print(f'Found {len(patch_files)} NeuLink models to re-serialize...')
+    assert len(patch_files) == 184, f'Expected 184, got {len(patch_files)}'
 
-    # Locate unique occurrence of old_mc in old_raw
-    old_mc_pos = old_raw.find(old_mc)
-    assert old_mc_pos >= 0 and old_raw.find(old_mc, old_mc_pos + 1) == -1, f'non-unique mcode in {ax_path.name}'
+    fixed_cnt = 0
+    for pt_path in patch_files:
+        ax_path = BUNDLE / pt_path.name[:-len('.patch_table.txt')]
+        old_raw = ax_path.read_bytes()
+        old_neu = extract_neu(ax_path)
+        old_mc = get_nl_mcode_bytes(old_neu)
 
-    # Re-serialize with fixed Builder.WriteVtable
-    parsed = du.parse_dot_neu(old_neu)
-    new_neu = bytes(du.gen_dot_neu(parsed, GenOption()))
-    verify_dc_vtable(new_neu)
-    new_mc = get_nl_mcode_bytes(new_neu)
-    assert new_mc == old_mc, f'mcode changed in {ax_path.name}!'
+        # Locate unique occurrence of old_mc in old_raw
+        old_mc_pos = old_raw.find(old_mc)
+        assert old_mc_pos >= 0 and old_raw.find(old_mc, old_mc_pos + 1) == -1, f'non-unique mcode in {ax_path.name}'
 
-    tmp_ax = TMP_DIR / (ax_path.name + '.new')
-    wrap(new_neu, BACKEND.AX8860, tmp_ax)
-    new_raw = tmp_ax.read_bytes()
-    new_mc_pos = new_raw.find(new_mc)
-    assert new_mc_pos >= 0 and new_raw.find(new_mc, new_mc_pos + 1) == -1, f'non-unique new mcode in {ax_path.name}'
+        # Re-serialize with fixed Builder.WriteVtable
+        parsed = du.parse_dot_neu(old_neu)
+        new_neu = bytes(du.gen_dot_neu(parsed, GenOption()))
+        verify_dc_vtable(new_neu)
+        new_mc = get_nl_mcode_bytes(new_neu)
+        assert new_mc == old_mc, f'mcode changed in {ax_path.name}!'
 
-    delta = new_mc_pos - old_mc_pos
-    # Update patch table offsets & verify every single SET_IMM site matches byte-for-byte!
-    lines = pt_path.read_text().splitlines()
-    new_lines = []
-    site_cnt = 0
-    for line in lines:
-        s = line.strip()
-        if not s or s.startswith('#'):
-            new_lines.append(line)
-            continue
-        parts = s.split()
-        old_off = int(parts[0])
-        assert old_mc_pos <= old_off < old_mc_pos + len(old_mc), f'patch off {old_off} outside mcode in {ax_path.name}'
-        new_off = old_off + delta
-        # Verify 12-byte instruction window around immediate is identical!
-        assert old_raw[old_off-4:old_off+8] == new_raw[new_off-4:new_off+8], f'SET_IMM bytes mismatch in {ax_path.name}'
-        parts[0] = str(new_off)
-        new_lines.append(' '.join(parts))
-        site_cnt += 1
-    assert site_cnt == 36, f'Expected 36 sites, got {site_cnt} in {ax_path.name}'
+        tmp_ax = TMP_DIR / (ax_path.name + '.new')
+        wrap(new_neu, BACKEND.AX8860, tmp_ax)
+        new_raw = tmp_ax.read_bytes()
+        new_mc_pos = new_raw.find(new_mc)
+        assert new_mc_pos >= 0 and new_raw.find(new_mc, new_mc_pos + 1) == -1, f'non-unique new mcode in {ax_path.name}'
 
-    tmp_pt = TMP_DIR / (pt_path.name + '.new')
-    tmp_pt.write_text('\n'.join(new_lines) + '\n')
+        delta = new_mc_pos - old_mc_pos
+        # Update patch table offsets & verify every single SET_IMM site matches byte-for-byte!
+        lines = pt_path.read_text().splitlines()
+        new_lines = []
+        site_cnt = 0
+        for line in lines:
+            s = line.strip()
+            if not s or s.startswith('#'):
+                new_lines.append(line)
+                continue
+            parts = s.split()
+            old_off = int(parts[0])
+            assert old_mc_pos <= old_off < old_mc_pos + len(old_mc), f'patch off {old_off} outside mcode in {ax_path.name}'
+            new_off = old_off + delta
+            # Verify 12-byte instruction window around immediate is identical!
+            assert old_raw[old_off-4:old_off+8] == new_raw[new_off-4:new_off+8], f'SET_IMM bytes mismatch in {ax_path.name}'
+            parts[0] = str(new_off)
+            new_lines.append(' '.join(parts))
+            site_cnt += 1
+        assert site_cnt == 36, f'Expected 36 sites, got {site_cnt} in {ax_path.name}'
 
-    # Verify C++ patch_axmodel runs cleanly on new_ax + new_pt!
-    tmp_patched = TMP_DIR / (ax_path.name + '.patched')
-    subprocess.check_call([str(PATCH_BIN), str(tmp_ax), str(tmp_pt), str(tmp_patched)], stdout=subprocess.DEVNULL)
-    patched_neu = extract_neu(tmp_patched)
-    verify_dc_vtable(patched_neu)
-    # Also patch old_ax with old_pt and verify patched mcode bytes match 100%!
-    tmp_old_patched = TMP_DIR / (ax_path.name + '.old_patched')
-    subprocess.check_call([str(PATCH_BIN), str(ax_path), str(pt_path), str(tmp_old_patched)], stdout=subprocess.DEVNULL)
-    assert get_nl_mcode_bytes(patched_neu) == get_nl_mcode_bytes(extract_neu(tmp_old_patched)), f'patched mcode mismatch {ax_path.name}'
+        tmp_pt = TMP_DIR / (pt_path.name + '.new')
+        tmp_pt.write_text('\n'.join(new_lines) + '\n')
 
-    # Commit atomically
-    tmp_ax.replace(ax_path)
-    tmp_pt.replace(pt_path)
-    tmp_patched.unlink(missing_ok=True)
-    tmp_old_patched.unlink(missing_ok=True)
-    fixed_cnt += 1
+        # Verify C++ patch_axmodel runs cleanly on new_ax + new_pt!
+        tmp_patched = TMP_DIR / (ax_path.name + '.patched')
+        subprocess.check_call([str(PATCH_BIN), str(tmp_ax), str(tmp_pt), str(tmp_patched)], stdout=subprocess.DEVNULL)
+        patched_neu = extract_neu(tmp_patched)
+        verify_dc_vtable(patched_neu)
+        # Also patch old_ax with old_pt and verify patched mcode bytes match 100%!
+        tmp_old_patched = TMP_DIR / (ax_path.name + '.old_patched')
+        subprocess.check_call([str(PATCH_BIN), str(ax_path), str(pt_path), str(tmp_old_patched)], stdout=subprocess.DEVNULL)
+        assert get_nl_mcode_bytes(patched_neu) == get_nl_mcode_bytes(extract_neu(tmp_old_patched)), f'patched mcode mismatch {ax_path.name}'
 
-print(f'SUCCESS: Re-serialized & 100% verified all {fixed_cnt}/184 NeuLink models!')
+        # Commit atomically
+        tmp_ax.replace(ax_path)
+        tmp_pt.replace(pt_path)
+        tmp_patched.unlink(missing_ok=True)
+        tmp_old_patched.unlink(missing_ok=True)
+        fixed_cnt += 1
+
+    print(f'SUCCESS: Re-serialized & 100% verified all {fixed_cnt}/184 NeuLink models!')
+
+
+if __name__ == "__main__":
+    main()
