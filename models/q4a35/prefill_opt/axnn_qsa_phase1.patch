@@ -1,0 +1,2998 @@
+diff --git a/axnn/axnn/backend/ax8860/cmd_dau.py b/axnn/axnn/backend/ax8860/cmd_dau.py
+index 6f0c32e9d6..ce88072965 100644
+--- a/axnn/axnn/backend/ax8860/cmd_dau.py
++++ b/axnn/axnn/backend/ax8860/cmd_dau.py
+@@ -74,7 +74,7 @@ class Dau(cmd_base.BaseCmd):
+         topk_cfg.maxmin_num_m1 = topk.k - 1
+         topk_cfg.total_num_m1 = topk.total - 1
+         topk_cfg.sort_type = topk.largest
+-        topk_cfg.out_mode = 2  # indices first, then data
++        topk_cfg.out_mode = 0 if topk.indices_only else 2  # INDEX or INDEX_AND_FP32
+         topk_cfg.eq_dat_insert_sel = topk.data_equal
+ 
+         assert topk_cfg.maxmin_num_m1 < 128, f"{topk_cfg.maxmin_num_m1}"
+diff --git a/axnn/axnn/backend/ax8860/fma_float.py b/axnn/axnn/backend/ax8860/fma_float.py
+index 1ac2d8e324..c7bdf43bf3 100644
+--- a/axnn/axnn/backend/ax8860/fma_float.py
++++ b/axnn/axnn/backend/ax8860/fma_float.py
+@@ -18,8 +18,9 @@ F32_POS_INF_U32 = np.array([np.inf], dtype=np.float32).view(np.uint32)[0]
+ dtype_name_to_enum = {
+     "U4": 0,
+     "S4": 1,
+-    "FP4": 3,
++    "FP4_E2M1": 2,
+     "E8M0": 3,
++    "MXE8M0": 3,
+     "U8": 4,
+     "S8": 5,
+     "FP8_E4M3": 6,
+diff --git a/axnn/axnn/backend/ax8860/op_attrs.py b/axnn/axnn/backend/ax8860/op_attrs.py
+index f3dec611f4..3c4b46db43 100644
+--- a/axnn/axnn/backend/ax8860/op_attrs.py
++++ b/axnn/axnn/backend/ax8860/op_attrs.py
+@@ -20,6 +20,8 @@ OP_Teng: typing.Set[str] = set(
+         "AxBEVPoolV2",
+         "AxBatchNorm",
+         "AxBlend",
++        "AxBlockDequantize",
++        "AxBlockQuantize",
+         "AxCalculateQuantizationParams",
+         "AxCast",
+         "AxCeil",
+@@ -60,6 +62,7 @@ OP_Teng: typing.Set[str] = set(
+         "AxLessOrEqual",
+         "AxLpNorm",
+         "AxLut",
++        "AxLutReluSum",
+         "AxMRoPE",
+         "AxMSDeformAttn",
+         "AxMax",
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/block_quantization.py b/axnn/axnn/backend/ax8860/oprimpl/block_quantization.py
+new file mode 100644
+index 0000000000..6b8e0f0019
+--- /dev/null
++++ b/axnn/axnn/backend/ax8860/oprimpl/block_quantization.py
+@@ -0,0 +1,99 @@
++import numpy as np
++
++from axnn.backend.ax8860.oprimpl.trans_reduce import trans_reduce
++from axnn.opset import datatype, graph_builder, oprdef, tensor, utils
++from axnn.opset.block_quantization import block_format
++
++
++def _row_tiles(x, builder_hints):
++    threads = builder_hints.num_threads if builder_hints else 1
++    if threads < 2 or x.ndim < 2 or x.size < 16 * 1024:
++        return [(slice(None),) * x.ndim]
++    axis = max(range(x.ndim - 1), key=lambda i: x.shape[i])
++    sizes = utils.divide(x.shape[axis], min(x.shape[axis], threads))
++    before = (slice(None),) * axis
++    after = (slice(None),) * (x.ndim - axis - 1)
++    return [(*before, part, *after) for part in utils.split2slices(sizes)]
++
++
++def _quantize_tile(attrs, x, r, scale, fmt):
++    g = graph_builder.GraphBuilder(attrs.prefix)
++    groups = scale.shape[-1]
++    group_shape = (groups, fmt.group_size)
++    values = x.explode(-1, group_shape)
++    allocation, peak = utils.align_tensor(tensor.Tensor(attrs.addprefix("peak"), scale.shape, datatype.bf16))
++    g.append_extra_tensor(allocation)
++    reduce_attrs = attrs.copy_update(method="max", dim=(-1,), keepdims=0, reduce_submodule="float", absolute=True)
++    g.update(trans_reduce(reduce_attrs, {"x": values}, {"r": peak}))
++
++    if fmt.scale_dtype == np.uint8:
++        # For BF16 peak = 2**e * (1 + mantissa / 128), a scale exponent
++        # increments exactly when the mantissa exceeds that of the format's maximum.
++        maximum = datatype.DType(fmt.element_dtype).max
++        exponent = int(np.floor(np.log2(maximum)))
++        mantissa = int(128 * (maximum / 2**exponent - 1))
++        bias = 128 * exponent - (127 - mantissa)
++        normal_min = g.from_numpy(np.array([128], dtype=np.uint16))
++        rounded = g.elemwise_int(
++            {"op": "max", "input_offsets": [bias, 0], "output_dtype": np.uint16},
++            {"x": peak.view(np.uint16), "y": normal_min},
++        )["r"]
++        g.AxCast({"to": "MXE8M0"}, {"x": rounded.view(datatype.bf16)}, {"r": scale.view(datatype.mxe8m0)})
++        # The reciprocal of an E8M0 scale is another exact power of two.
++        exponent_sum = g.from_numpy(np.array([254], dtype=np.uint8))
++        reciprocal = g.elemwise_int({"op": "sub", "output_dtype": np.uint8}, {"x": exponent_sum, "y": scale})["r"]
++        normalizer = reciprocal.view(datatype.mxe8m0)
++        operation = {"op": "mul"}
++    else:
++        inv_max = g.from_numpy(np.array([1 / 6], dtype=np.float32))
++        min_scale = g.from_numpy(np.array([2**-9], dtype=np.float32))
++        g.fma_float(
++            {"op": "max", "output_dtype": scale.dtype},
++            {"x": peak, "y": inv_max, "z": min_scale},
++            {"r": scale},
++        )
++        normalizer = scale.view(datatype.fp8_e4m3)
++        operation = {"op": "div", "high_precision_div": True}
++
++    # Scale broadcast and low-precision writeback share one job. FP2D packs
++    # FP4 nibbles or writes FP8 without materializing a normalized tensor.
++    result = r.view(fmt.element_dtype).explode(-1, group_shape)
++    g.elemwise_float(
++        {**operation, "output_dtype": result.dtype},
++        {"x": values, "y": normalizer.explode(-1, (groups, 1))},
++        {"r": result},
++    )
++    return g.results()
++
++
++def quantize_builder(attrs, inputs, outputs, builder_hints=None):
++    x, r, scale = inputs["x"], outputs["r"], outputs["r_scale"]
++    fmt = block_format(attrs)
++    return graph_builder.merge_results(
++        *(
++            _quantize_tile(attrs.copy_update(prefix=attrs.addprefix(str(i))), x[part], r[part], scale[part], fmt)
++            for i, part in enumerate(_row_tiles(x, builder_hints))
++        )
++    )
++
++
++def dequantize_builder(attrs, inputs, outputs, builder_hints=None):
++    x, scale, r = inputs["x"], inputs["scale"], outputs["r"]
++    fmt = block_format(attrs)
++    g = graph_builder.GraphBuilder(attrs.prefix)
++    scale_dtype = datatype.mxe8m0 if fmt.scale_dtype == np.uint8 else fmt.scale_dtype
++    groups = scale.shape[-1]
++    group_shape = (groups, fmt.group_size)
++    for part in _row_tiles(r, builder_hints):
++        payload = x[part].view(fmt.element_dtype).explode(-1, group_shape)
++        group_scales = scale[part].view(scale_dtype).explode(-1, (groups, 1))
++        g.elemwise_float(
++            {"op": "mul", "output_dtype": r.dtype},
++            {"x": payload, "y": group_scales},
++            {"r": r[part].explode(-1, group_shape)},
++        )
++    return g.results()
++
++
++oprdef.Opr("AxBlockQuantize").setBuilder(quantize_builder)
++oprdef.Opr("AxBlockDequantize").setBuilder(dequantize_builder)
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/fma.py b/axnn/axnn/backend/ax8860/oprimpl/fma.py
+index 83f053cd34..87af2318cf 100644
+--- a/axnn/axnn/backend/ax8860/oprimpl/fma.py
++++ b/axnn/axnn/backend/ax8860/oprimpl/fma.py
+@@ -222,6 +222,8 @@ def fma_float_pyfn(attrs, inputs: typing.Dict[str, np.ndarray]):
+         r = np.float32(mul_r + z)
+     elif op == "sub":
+         r = np.float32(mul_r - z)
++    elif op == "max":
++        r = np.maximum(mul_r, z)
+     else:
+         assert False, f"unsupported op: {op}"
+ 
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/gather.py b/axnn/axnn/backend/ax8860/oprimpl/gather.py
+index 15ca90712f..3f331d1430 100644
+--- a/axnn/axnn/backend/ax8860/oprimpl/gather.py
++++ b/axnn/axnn/backend/ax8860/oprimpl/gather.py
+@@ -4,6 +4,7 @@ from typing import Dict
+ import numpy as np
+ 
+ from axnn.backend.ax8860 import subip
++from axnn.backend.ax8860 import cmd_base
+ from axnn.backend.ax8860 import cmd_sdma
+ from axnn.backend.ax8860 import cmd_teng
+ from axnn.backend.ax8860 import backend_types as types
+@@ -12,6 +13,7 @@ from axnn.opset import oprdef
+ from axnn.opset import tensor
+ from axnn.opset import tiler_def
+ from axnn.opset import utils
++from axnn.opset.reference import gather_elements
+ 
+ 
+ PARALLEL_TILE_MIN_BYTES = 32 * 1024
+@@ -242,5 +244,47 @@ def builder(
+     return g.results()
+ 
+ 
++def gather_elements_builder(attrs, inputs_spec, outputs_spec, builder_hints: oprdef.BuilderHints = None):
++    tx = inputs_spec["x"]
++    indices = inputs_spec["indices"]
++    tr = outputs_spec["r"]
++    tile_count = min(tx.shape[0], builder_hints.num_threads) if builder_hints is not None else 1
++    if (
++        tile_count <= 1
++        or tx.ndim != 2
++        or indices.ndim != 2
++        or attrs["dim"] not in (-1, 1)
++        or attrs["dst_sub_offset"] is not None
++        or indices.shape[0] != tx.shape[0]
++        or tr.size > PARALLEL_TILE_MIN_BYTES
++        or tr.name in (tx.name, indices.name)
++        or any(
++            t.memory_type != types.MemoryType.OCM
++            or t.name in builder_hints.ddr_tensors
++            or t.num_bits % 8
++            or t.bit_strides[-1] != t.num_bits
++            or t.offset % cmd_base.AXI_WIDTH_BYTE
++            or t.bit_strides[0] % cmd_base.AXI_WIDTH_BIT
++            for t in (tx, indices, tr)
++        )
++    ):
++        return gather_elements.AxGatherElements_builder(attrs, inputs_spec, outputs_spec, builder_hints)
++
++    # Distribute whole rows evenly and prevent nested tiling of each group.
++    rows, extra = divmod(tx.shape[0], tile_count)
++    sub_hints = copy.copy(builder_hints)
++    sub_hints.num_threads = 1
++    g = graph_builder.GraphBuilder(attrs.prefix)
++    for tile in utils.split2slices([rows + (i < extra) for i in range(tile_count)]):
++        x, idx, result = (t[tile, :] for t in (tx, indices, tr))
++        if x.shape[0] == 1:
++            # A single row needs no index bias and can write directly to its destination.
++            g.AxGather({"dim": 0}, {"x": x.squeeze_one(0), "indices": idx.squeeze_one(0)}, {"r": result.squeeze_one(0)})
++        else:
++            g.AxGatherElements({"dim": 1}, {"x": x, "indices": idx}, {"r": result}, builder_hints=sub_hints)
++    return g.results()
++
++
++oprdef.Opr("AxGatherElements").setBuilder(gather_elements_builder)
+ oprdef.Opr("AxGather").setBuilder(builder)
+ oprdef.Opr("gather").setBuilder(builder)
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/lut_relu_sum.py b/axnn/axnn/backend/ax8860/oprimpl/lut_relu_sum.py
+new file mode 100644
+index 0000000000..e87fef07fe
+--- /dev/null
++++ b/axnn/axnn/backend/ax8860/oprimpl/lut_relu_sum.py
+@@ -0,0 +1,42 @@
++from functools import cache
++
++from axnn.backend.ax8860 import subip
++from axnn.backend.ax8860.oprimpl.activation import build_float_lut_meta
++from axnn.opset import graph_builder, lut_utils, oprdef, utils
++
++
++@cache
++def _identity_table():
++    # Equal power-of-two intervals preserve integral coordinates through interpolation.
++    return lut_utils.gen_float_lut_params(
++        func=lambda x: x,
++        input_exp_offset=0,
++        input_signed=False,
++        nodes=[i << 20 for i in range(17)],
++        output_signed=False,
++        output_exp_offset=0,
++        pos_bits=24,
++        data_bits=24,
++    )
++
++
++def builder(attrs, inputs_spec, outputs_spec, builder_hints=None):
++    x, r = inputs_spec["x"], outputs_spec["r"]
++    rows, heads, width = x.shape
++    assert x.bit_strides[-1] == x.num_bits and r.bit_strides[-1] == r.num_bits
++    g = graph_builder.GraphBuilder(attrs.prefix)
++    threads = builder_hints.num_threads if builder_hints else 1
++    for part in utils.split2slices(utils.divide(rows, min(rows, threads))):
++        # Strided DMA interleaves the four heads for each vector of 16 independent keys.
++        src = x[part, :, :].explode(-1, (width // 16, 16)).permute(0, 2, 1, 3)
++        dst = r[part, :].explode(-1, (width // 16, 16))
++        # Unsigned conversion clamps negatives to zero. Keep both linear tails disabled.
++        lut = subip.Lut(input_exp_offset=attrs.shift, output_exp_offset=-attrs.shift)
++        meta, compute = build_float_lut_meta(g, dst, compute_inputs=[src], lut=lut, fetch_params=_identity_table())
++        compute.fma_float.topo_lut_reduce = 1
++        compute.fma_float.reduce = subip.Reduce(method=subip.FloatReduceMethod.SUM, n=heads)
++        g.append_job(meta)
++    return g.results()
++
++
++oprdef.Opr("AxLutReluSum").setBuilder(builder)
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/scatter.py b/axnn/axnn/backend/ax8860/oprimpl/scatter.py
+index ba2f50b927..dcf9ca0bcb 100644
+--- a/axnn/axnn/backend/ax8860/oprimpl/scatter.py
++++ b/axnn/axnn/backend/ax8860/oprimpl/scatter.py
+@@ -209,6 +209,55 @@ def base_builder(
+     cmds = []
+     g = graph_builder.GraphBuilder(attrs.prefix)
+ 
++    if (
++        builder_hints is not None
++        and builder_hints.num_threads > 1
++        and tr.size >= 2 * PARALLEL_TILE_MIN_BYTES
++        and dim == 1
++        and len(tr.shape) == len(t_indices.shape) == len(t_updates.shape) == 2
++        and tr.shape[0] > 1
++        and t_indices.shape == t_updates.shape
++        and t_indices.shape[0] == tr.shape[0]
++        and not nmc
++        and assign_initial_value
++        and tx.name == tr.name
++        and tx == tr
++        and tr.name not in (t_indices.name, t_updates.name)
++        and all(
++            t.memory_type == MemoryType.OCM and t.name not in builder_hints.ddr_tensors
++            for t in (tr, t_indices, t_updates)
++        )
++        and all(t.is_contiguous() for t in (tr, t_indices, t_updates))
++        and tr.offset * 8 % cmd_base.AXI_WIDTH_BIT == 0
++        and tr.bit_strides[0] % cmd_base.AXI_WIDTH_BIT == 0
++    ):
++        # Last-axis indices are local to each row. The aligned row views
++        # describe the disjoint physical writes to the scheduler.
++        tile_count = min(builder_hints.num_threads, tr.shape[0], tr.size // PARALLEL_TILE_MIN_BYTES)
++        rows_per_tile, extra_rows = divmod(tr.shape[0], tile_count)
++        row_slices = utils.split2slices([rows_per_tile + (i < extra_rows) for i in range(tile_count)])
++        sub_hints = copy.copy(builder_hints)
++        sub_hints.num_threads = 1
++        tile_attrs = attrs.copy_update(dim=1, _disable_tile=True)
++        row_attrs = tile_attrs.copy_update(dim=0)
++        for rows in row_slices:
++            out_tile = tr[rows, :]
++            indices_tile = t_indices[rows, :]
++            updates_tile = t_updates[rows, :]
++            sub_attrs = tile_attrs
++            if out_tile.shape[0] == 1:
++                sub_attrs = row_attrs
++                out_tile = out_tile.squeeze_one(0)
++                indices_tile = indices_tile.squeeze_one(0)
++                updates_tile = updates_tile.squeeze_one(0)
++            g.scatter(
++                sub_attrs,
++                {"x": out_tile, "indices": indices_tile, "updates": updates_tile},
++                {"r": out_tile},
++                builder_hints=sub_hints,
++            )
++        return g.results()
++
+     if len(t_indices.shape) > 1:
+         return scatter_elements(g, attrs, tx, tr, t_indices, t_updates, dim, builder_hints)
+ 
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/topk.py b/axnn/axnn/backend/ax8860/oprimpl/topk.py
+index e167fa9b44..e7eec01c2c 100644
+--- a/axnn/axnn/backend/ax8860/oprimpl/topk.py
++++ b/axnn/axnn/backend/ax8860/oprimpl/topk.py
+@@ -15,13 +15,13 @@ def atom_topk_builder(
+     attrs: oprdef.Attrs, inputs_spec: typing.Dict[str, tensor.Tensor], outputs_spec: typing.Dict[str, tensor.Tensor]
+ ):
+     tx = inputs_spec["x"]
+-    tr = outputs_spec["r"]  # first indices, then values
++    tr = outputs_spec["r"]
+ 
+     k = attrs["k"]
+     assert k <= MAX_K, "need to slice"
+     largest = attrs["largest"]
+ 
+-    topk = subip.Topk(k=k, total=tx.shape[-1], largest=largest, data_equal=0)
++    topk = subip.Topk(k=k, total=tx.shape[-1], largest=largest, data_equal=0, indices_only=bool(attrs["indices_only"]))
+ 
+     cmd = cmd_dau.Dau(topk=topk)
+     cmd.set_input(tx)
+@@ -56,7 +56,8 @@ def topk_builder(
+ ):
+     tx = inputs_spec["x"]
+     tr_indices = outputs_spec["indices"]
+-    tr_values = outputs_spec["values"]
++    indices_only = attrs["indices_only"]
++    tr_values = outputs_spec.get("values")
+ 
+     dim = attrs["dim"]
+     k = attrs["k"]
+@@ -75,34 +76,30 @@ def topk_builder(
+         perm.append(dim)
+         tx_trans = g.AxTranspose({"perm": perm}, {"x": tx}, output_name="_tx_trans")["r"]
+ 
+-        tr_indices_trans, tr_values_trans = g.AxTopK(
+-            {"dim": -1, "k": k, "largest": largest, "sorted": 1}, {"x": tx_trans}
+-        )[("indices", "values")]
++        transposed = g.AxTopK({"dim": -1, "k": k, "largest": largest, "indices_only": indices_only}, {"x": tx_trans})
+ 
+         perm = [i for i in range(len(tx.shape))]
+         idx = perm.pop(-1)
+         perm.insert(dim, idx)
+-        g.AxTranspose({"perm": perm}, {"x": tr_indices_trans}, {"r": tr_indices})
+-        g.AxTranspose({"perm": perm}, {"x": tr_values_trans}, {"r": tr_values})
++        g.AxTranspose({"perm": perm}, {"x": transposed["indices"]}, {"r": tr_indices})
++        if not indices_only:
++            g.AxTranspose({"perm": perm}, {"x": transposed["values"]}, {"r": tr_values})
+ 
+         return g.results()
+ 
+     # hardware only supports dtype = FP32, for other cases, use cast
+     if tx.dtype.typename != "FP32":
+-        tx_fp32 = g.AxCast({"to": "FP32"}, {"x": tx}, output_name="_tx_fp32")["r"]
+-
+-        tr_values_fp32 = tensor.Tensor(attrs.addprefix("_tr_values_fp32"), tr_values.shape, dtype="FP32")
+-        g.append_extra_tensor(utils.align_tensor(tr_values_fp32)[0])
+-
+-        g.AxTopK(
+-            {"dim": dim, "k": k, "largest": largest, "sorted": 1},
+-            {"x": tx_fp32},
+-            {"indices": tr_indices, "values": tr_values_fp32},
+-        )
+-
+-        g.AxCast({"to": tx.dtype.typename}, {"x": tr_values_fp32}, {"r": tr_values})
+-
+-        return g.results()
++        tx = g.AxCast({"to": "FP32"}, {"x": tx}, output_name="_tx_fp32")["r"]
++        if not indices_only:
++            tr_values_fp32 = tensor.Tensor(attrs.addprefix("_tr_values_fp32"), tr_values.shape, dtype="FP32")
++            g.append_extra_tensor(utils.align_tensor(tr_values_fp32)[0])
++            g.AxTopK(
++                {"dim": dim, "k": k, "largest": largest},
++                {"x": tx},
++                {"indices": tr_indices, "values": tr_values_fp32},
++            )
++            g.AxCast({"to": tr_values.dtype.typename}, {"x": tr_values_fp32}, {"r": tr_values})
++            return g.results()
+ 
+     if k > MAX_K:
+         inf_value = -np.inf if largest == 1 else np.inf
+@@ -119,49 +116,33 @@ def topk_builder(
+             )
+         )
+ 
+-    """
+-    if k > MAX_K,
+-        1. find top MAX_K items, set them to +inf/-inf
+-        2. repeat step 1 util remaining k <= MAX_K, and do topk for the last time
+-    """
+-    tr_mixed_shape = tr_indices.shape[:-1] + (2, tr_indices.shape[-1])
+-    tr_mixed = tensor.Tensor(attrs.addprefix("_tr_mixed"), tr_mixed_shape, dtype="S32")
+-    g.append_extra_tensor(utils.align_tensor(tr_mixed)[0])
+-
+-    if k > MAX_K:
+-        k_slices = utils.split2slices(utils.split(MAX_K, k))
+-        # process slices of k
+-        for k_idx in range(len(k_slices)):
+-            is_last_k_slice = k_idx == len(k_slices) - 1
+-            k_slice = k_slices[k_idx]
+-            C = k_slice.stop - k_slice.start
+-            sub_attrs = attrs.copy_update(k=C)
+-
+-            # Atom TopK writes one disjoint k slice of the complete mixed
+-            # indices/value tensor. Slice-aware topo allows the current slice
+-            # to be consumed before later slices are produced.
+-            tr_sub_mixed = tr_mixed[..., k_slice]
+-
+-            cmd = atom_topk_builder(sub_attrs, {"x": tx}, {"r": tr_sub_mixed})
+-            g.append_job(cmd)
+-
+-            # Scatter consumes the indices view from the slice just produced.
+-            tr_sub_indices = tr_sub_mixed[..., :1, :].squeeze_one(-2)
+-
+-            # Exclude selected positions from the next Top128 pass.
+-            if not is_last_k_slice:
+-                tx = _mask_topk(g, tx, tr_sub_indices, constants, attrs.addprefix(f"_masked_{k_idx}"))
++    # DAU emits a contiguous vector per row. Write indices directly unless the
++    # caller requests a strided last axis, which needs a final layout move.
++    if indices_only:
++        result = tr_indices
++        if tr_indices.bit_strides[-1] != tr_indices.num_bits:
++            full, result = utils.align_tensor(tensor.Tensor(attrs.addprefix("_tr_indices"), tr_indices.shape, "S32"))
++            g.append_extra_tensor(full)
++        indices = result
+     else:
+-        cmd = atom_topk_builder(attrs, {"x": tx}, {"r": tr_mixed})
+-        g.append_job(cmd)
+-
+-    # Materialize the complete logical outputs after all TopK jobs finish. The
+-    # caller owns the destination layout and strides.
+-    tr_mixed_indices = tr_mixed[..., :1, :].squeeze_one(-2)
+-    tr_mixed_values = tr_mixed[..., 1:, :].squeeze_one(-2)
+-    tr_mixed_values.dtype = np.float32
+-    g.mv({}, {"x": tr_mixed_indices}, {"r": tr_indices})
+-    g.mv({}, {"x": tr_mixed_values}, {"r": tr_values})
++        mixed_shape = tr_indices.shape[:-1] + (2, k)
++        result = tensor.Tensor(attrs.addprefix("_tr_mixed"), mixed_shape, dtype="S32")
++        g.append_extra_tensor(utils.align_tensor(result)[0])
++        indices = result[..., 0:1, :].squeeze_one(-2)
++
++    # Each pass writes a disjoint K slice. Mask only the indices from that pass.
++    for i, part in enumerate(utils.split2slices(utils.split(MAX_K, k))):
++        sub_attrs = attrs.copy_update(k=part.stop - part.start)
++        g.append_job(atom_topk_builder(sub_attrs, {"x": tx}, {"r": result[..., part]}))
++        if part.stop < k:
++            tx = _mask_topk(g, tx, indices[..., part], constants, attrs.addprefix(f"_masked_{i}"))
++
++    if indices is not tr_indices:
++        g.mv({}, {"x": indices}, {"r": tr_indices})
++    if not indices_only:
++        values = result[..., 1:, :].squeeze_one(-2)
++        values.dtype = np.float32
++        g.mv({}, {"x": values}, {"r": tr_values})
+ 
+     return g.results()
+ 
+diff --git a/axnn/axnn/backend/ax8860/oprimpl/trans_reduce.py b/axnn/axnn/backend/ax8860/oprimpl/trans_reduce.py
+index ead47698c1..0584f9ffd5 100644
+--- a/axnn/axnn/backend/ax8860/oprimpl/trans_reduce.py
++++ b/axnn/axnn/backend/ax8860/oprimpl/trans_reduce.py
+@@ -124,6 +124,7 @@ def _builder(attrs, inputs_spec, rdma_t, wdma_t) -> cmd_teng.Teng:
+             fma_float=FMAFloatBuilder(
+                 input_data_offsets=[input_offset, None, None],
+                 output_data_offset=output_offset,
++                abs=subip.Abs() if attrs.get("absolute") else None,
+                 reduce=subip.Reduce(
+                     method=reduce_type,
+                     n=K,
+@@ -403,6 +404,7 @@ def split_kernel(
+         fma_float = None
+     else:
+         fma_float = FMAFloatBuilder(
++            abs=subip.Abs() if attrs.get("absolute") else None,
+             reduce=subip.Reduce(
+                 method=reduce_method,
+                 n=K_a // ALIGNMENT,
+diff --git a/axnn/axnn/backend/ax8860/ops.py b/axnn/axnn/backend/ax8860/ops.py
+index 8c975df33e..ccceebdc7c 100644
+--- a/axnn/axnn/backend/ax8860/ops.py
++++ b/axnn/axnn/backend/ax8860/ops.py
+@@ -711,12 +711,12 @@ def lut_verification(attrs, inputs, got, expected, err_msg=None):
+ 
+ (
+     oprdef.OprDef("fma_float")
+-    # y * x + z
++    # Apply the selected operation to x * y and z.
+     .input("x")
+     .input("y")
+     .input("z")
+     .output("r")
+-    .attr("op", default="add", types="Str")  # 支持add, sub
++    .attr("op", default="add", types="Str")
+     .attr("input_data_offsets", default=[0, 0, 0], types="List[Int]")
+     .attr("output_data_offset", default=0, types="Int")
+     .attr("output_rounding", default=None, types="Int")
+@@ -1168,6 +1168,7 @@ import axnn.backend as backend
+ import axnn.backend.ax8860.oprimpl.activation
+ import axnn.backend.ax8860.oprimpl.arithmetic
+ import axnn.backend.ax8860.oprimpl.blend
++import axnn.backend.ax8860.oprimpl.block_quantization
+ import axnn.backend.ax8860.oprimpl.broadcast
+ import axnn.backend.ax8860.oprimpl.conv
+ import axnn.backend.ax8860.oprimpl.conv_v2
+@@ -1237,6 +1238,7 @@ import axnn.backend.ax8860.oprimpl.nonzero
+ import axnn.backend.ax8860.oprimpl.gridsample
+ import axnn.backend.ax8860.oprimpl.reduce_max_sub
+ import axnn.backend.ax8860.oprimpl.exp_sum
++import axnn.backend.ax8860.oprimpl.lut_relu_sum
+ import axnn.backend.ax8860.oprimpl.reduce_add_div
+ import axnn.backend.ax8860.oprimpl.neulink
+ import axnn.backend.ax8860.oprimpl.signal
+diff --git a/axnn/axnn/backend/ax8860/subip.py b/axnn/axnn/backend/ax8860/subip.py
+index d60d3c43b6..b5528f8d3b 100644
+--- a/axnn/axnn/backend/ax8860/subip.py
++++ b/axnn/axnn/backend/ax8860/subip.py
+@@ -70,6 +70,7 @@ class Topk:
+     total: int = None
+     largest: int = None
+     data_equal: int = None
++    indices_only: bool = False
+ 
+     def __repr__(self) -> str:
+         return "Topk"
+diff --git a/axnn/axnn/backend/ax8860/temppytest/program_transformation_test.py b/axnn/axnn/backend/ax8860/temppytest/program_transformation_test.py
+index c4baad70d6..9ccf181df5 100644
+--- a/axnn/axnn/backend/ax8860/temppytest/program_transformation_test.py
++++ b/axnn/axnn/backend/ax8860/temppytest/program_transformation_test.py
+@@ -202,6 +202,21 @@ def test_runtime_scale2_matmul_wait_instructions(tmp_path, monkeypatch, prefetch
+     lut = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6])
+     torch.testing.assert_close(output, (x.float() @ lut[codes.long()].T) * scale2, rtol=0, atol=0)
+ 
++    (cycle_path,) = tmp_path.rglob("simulator_cycle_trace.json")
++    cycle_events = json.loads(cycle_path.read_text())["traceEvents"]
++    dispatchers = {}
++    for event in cycle_events:
++        if event.get("tid") == "DISPATCHER" and event["name"].startswith(("EU-CHUNK-", "CHUNK-")):
++            dispatchers.setdefault(event["pid"], []).append(event)
++    assert dispatchers
++    for chunks in dispatchers.values():
++        assert len(chunks) >= 2 and len(chunks) % 2 == 0
++        for begin, end in zip(chunks[::2], chunks[1::2], strict=True):
++            assert (begin["ph"], end["ph"]) == ("B", "E")
++            assert begin["name"].startswith("EU-CHUNK-")
++            assert begin["name"] == end["name"]
++            assert begin["ts"] <= end["ts"]
++
+     (program_path,) = tmp_path.rglob("compiled_program.json")
+     events = json.loads(program_path.read_text())["traceEvents"]
+     previous = {}
+diff --git a/axnn/axnn/backend/pytests/gather_test.py b/axnn/axnn/backend/pytests/gather_test.py
+index 056040154f..0c8fc9f51c 100644
+--- a/axnn/axnn/backend/pytests/gather_test.py
++++ b/axnn/axnn/backend/pytests/gather_test.py
+@@ -519,6 +519,99 @@ def test_gather_elements():
+     verify("AxGatherElements", gather_elements_coverage, transform_gather_elements, a256=True)
+ 
+ 
++@pytest.mark.opcoverage
++@backend_support(only="AX8860")
++@pytest.mark.parametrize(
++    "rows,threads,count,expected_gathers",
++    [
++        (1, 4, 512, 1),
++        (3, 4, 512, 3),
++        (4, 1, 512, 1),
++        (4, 2, 512, 2),
++        (5, 4, 512, 4),
++        (8, 8, 512, 8),
++        (64, 4, 128, 4),
++        (2, 4, 16384, 4),
++    ],
++)
++def test_gather_elements_row_limits(rows, threads, count, expected_gathers):
++    from axnn.backend import get_backend
++    from axnn.opset import oprdef, tensor
++
++    # OCM retries can request more threads than the number of physical TENGs.
++    # Wide rows should retain the existing Gather split across columns.
++    x = tensor.Tensor("x", (rows, max(2048, count)), dtype="s32")
++    indices = tensor.Tensor("indices", (rows, count), dtype="s32")
++    result = get_backend("AX8860").build(
++        "AxGatherElements",
++        oprdef.Attrs(dim=-1),
++        {"x": x, "indices": indices},
++        {"r": tensor.Tensor("r", indices.shape, dtype=x.dtype)},
++        builder_hints=BuilderHints(num_threads=threads, ocm_size=7 << 20),
++    )
++    gathers = [job.gather for job in result["jobs"] if getattr(job, "gather", None)]
++    assert len(gathers) == expected_gathers
++    assert sum(g.index_num for g in gathers) == rows * count
++    assert max(g.index_num for g in gathers) - min(g.index_num for g in gathers) <= count
++
++
++@pytest.mark.opcoverage
++@backend_support(only="AX8860")
++@pytest.mark.parametrize(
++    "rows,width,count,dtype,dim,pad",
++    [
++        (4, 34816, 2048, "float32", -1, 0),
++        (4, 2048, 512, "int32", 1, 0),
++        (4, 2048, 512, "int32", -1, 8),
++        (5, 2048, 512, "int32", -1, 8),
++        (16, 2048, 512, "float32", 1, 0),
++    ],
++)
++def test_gather_elements_ocm_rows(tmp_path, rows, width, count, dtype, dim, pad):
++    import torch
++
++    import axnn.dsl as ax
++    from axnn.dsl.perf_analyzer import analyze_files
++
++    ax.init(chip_num=1)
++    data = torch.arange(rows * (width + pad), dtype=getattr(torch, dtype)).reshape(rows, width + pad)
++    indices = torch.randint(
++        width, (rows, count + pad), generator=torch.Generator().manual_seed(8860), dtype=torch.int32
++    )
++    indices[:, pad : pad + 3] = torch.tensor([width - 1, 0, width - 1])
++    output = torch.empty(indices.shape, dtype=data.dtype)
++    expected = torch.full_like(output, -1)
++    expected[:, pad:] = torch.gather(data[:, pad:], dim, indices[:, pad:].long())
++
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_dsl_perf=True, dump_path=tmp_path)
++    def kernel(data, indices, output):
++        result = ax.dsl.full(output.shape, output.dtype, -1)
++        ax.dsl.gather(ax.dsl.load(data)[:, pad:], ax.dsl.load(indices)[:, pad:], dim=dim, r=result[:, pad:])
++        ax.dsl.store(result, r=output)
++        return output
++
++    kernel[1, 4](data, indices, output)
++    torch.testing.assert_close(output, expected, rtol=0, atol=0)
++    report = analyze_files(
++        tmp_path / "dsl_perf_metadata.yaml", tmp_path / "simulator_cycle_trace.json", tmp_path / "report.json"
++    )
++    jobs = [
++        job
++        for tile in report["tiles"]
++        for op in tile["operators"]
++        if op["name"].startswith("AxGatherElements")
++        for job in op["jobs"]
++        if job["name"].startswith("AxGatherElements")
++    ]
++    # Multi-row tiles also have index arithmetic and a result move.
++    gathers = [j for j in jobs if len(j["inputs"]) == 2 and len(j["inputs"][0]["shape"]) == 1]
++    assert len(gathers) == 4
++    assert sum(j["inputs"][0]["element_count"] for j in gathers) == rows * count
++    if rows == 4:
++        assert len(jobs) == 4
++        assert {job["eu"] for job in gathers} == {"TENG0", "TENG1", "TENG2", "TENG3"}
++
++
+ @pytest.mark.opcoverage
+ @backend_support(only="AX620E")
+ def test_gather_elements_ax620e_ddr():
+diff --git a/axnn/axnn/dsl/api/builder.py b/axnn/axnn/dsl/api/builder.py
+index 918259d164..bd3ab7bee3 100644
+--- a/axnn/axnn/dsl/api/builder.py
++++ b/axnn/axnn/dsl/api/builder.py
+@@ -25,6 +25,7 @@ def builder(
+     dump_dsl_perf=False,
+     dump_path=None,
+     use_mlir=False,
++    prefer_older_ocm=False,
+ ):
+     """Decorate a Python function as a launchable AXDSL kernel.
+ 
+@@ -61,6 +62,8 @@ def builder(
+             directory under the current working directory.
+         use_mlir: Use MLIR graph rewriting, structured control flow, and one-pass scheduling on NPU.
+             Defaults to the AX transformation and Python compilation.
++        prefer_older_ocm: Prefer older free ranges during private OCM allocation.
++            Uses Python address placement for this policy, including with MLIR scheduling.
+ 
+     Returns:
+         A decorator, or a launchable kernel for the no-parentheses form.
+@@ -98,6 +101,7 @@ def builder(
+             dump_dsl_perf=dump_dsl_perf,
+             dump_path=dump_path,
+             use_mlir=use_mlir,
++            prefer_older_ocm=prefer_older_ocm,
+         )
+ 
+     if _func is None:  # 带参数的装饰器
+diff --git a/axnn/axnn/dsl/api/control_flow/switch.py b/axnn/axnn/dsl/api/control_flow/switch.py
+index ec009d8511..c67caf65fb 100644
+--- a/axnn/axnn/dsl/api/control_flow/switch.py
++++ b/axnn/axnn/dsl/api/control_flow/switch.py
+@@ -13,12 +13,16 @@ def graph_create(outer_ctx_chip, outer_ctx_core, body_func: callable, *operands)
+     inner_ctx_chip = SubContext()
+     inner_ctx_core = SubContext()
+     inner_ctx_chip.args = operands
++    inner_ctx_chip.grid_index = outer_ctx_chip.grid_index
++    inner_ctx_chip.grid_shape = outer_ctx_chip.grid_shape
+     inner_ctx_chip.op_counter = outer_ctx_chip.op_counter
+     inner_ctx_chip.tensor_name_counter = outer_ctx_chip.tensor_name_counter
+     inner_ctx_chip.tensors = outer_ctx_chip.tensors
+     inner_ctx_chip.derived_tensor_ops = outer_ctx_chip.derived_tensor_ops
+     inner_ctx_chip.constants = outer_ctx_chip.constants
+     inner_ctx_chip.ddr_tensor = outer_ctx_chip.ddr_tensor
++    inner_ctx_chip.shared_ocm_tensors = outer_ctx_chip.shared_ocm_tensors
++    inner_ctx_chip.shared_ocm_tensor_idx = outer_ctx_chip.shared_ocm_tensor_idx
+     inner_ctx_core.op_counter = outer_ctx_core.op_counter
+     inner_ctx_core.tensor_name_counter = outer_ctx_core.tensor_name_counter
+     inner_ctx_core.tensors = outer_ctx_core.tensors
+@@ -41,6 +45,7 @@ def graph_create(outer_ctx_chip, outer_ctx_core, body_func: callable, *operands)
+             name=body_func.__name__,
+         )
+     finally:
++        outer_ctx_chip.shared_ocm_tensor_idx = inner_ctx_chip.shared_ocm_tensor_idx
+         ctx.pop_sub_ctx()
+ 
+ 
+diff --git a/axnn/axnn/dsl/api/dsl_api.py b/axnn/axnn/dsl/api/dsl_api.py
+index f220a6a5ff..d6e7635803 100644
+--- a/axnn/axnn/dsl/api/dsl_api.py
++++ b/axnn/axnn/dsl/api/dsl_api.py
+@@ -38,6 +38,7 @@ from axnn.dsl.api.lang.mul import mul
+ from axnn.dsl.api.lang.nonzero import nonzero
+ from axnn.dsl.api.lang.ones import ones
+ from axnn.dsl.api.lang.pad import pad
++from axnn.dsl.api.lang.quantize import dequantize, quantize
+ from axnn.dsl.api.lang.quick_gelu import quick_gelu
+ from axnn.dsl.api.lang.reciprocal import reciprocal
+ from axnn.dsl.api.lang.reshape import reshape
+@@ -50,7 +51,7 @@ from axnn.dsl.api.lang.softplus import softplus
+ from axnn.dsl.api.lang.sqrt import sqrt
+ from axnn.dsl.api.lang.store import store
+ from axnn.dsl.api.lang.sub import sub
+-from axnn.dsl.api.lang.sum import sum
++from axnn.dsl.api.lang.sum import lut_relu_sum, sum
+ from axnn.dsl.api.lang.tanh import tanh
+ from axnn.dsl.api.lang.tensor_descriptor import make_tensor_descriptor, TensorDescriptor
+ from axnn.dsl.api.lang.topk import topk
+diff --git a/axnn/axnn/dsl/api/dtype.py b/axnn/axnn/dsl/api/dtype.py
+index b48f051a10..70fe5d5176 100644
+--- a/axnn/axnn/dsl/api/dtype.py
++++ b/axnn/axnn/dsl/api/dtype.py
+@@ -30,6 +30,8 @@ fp8_e4m3 = DslDtype.fp8_e4m3
+ fp8_e5m2 = DslDtype.fp8_e5m2
+ #: 8-bit E4M3 microscaling floating-point dtype.
+ mxfp8_e4m3 = DslDtype.mxfp8_e4m3
++#: 8-bit E5M2 microscaling floating-point dtype.
++mxfp8_e5m2 = DslDtype.mxfp8_e5m2
+ #: 4-bit microscaling floating-point dtype.
+ mxfp4 = DslDtype.mxfp4
+ #: 8-bit microscaling exponent dtype used by MX block scales.
+@@ -52,6 +54,7 @@ __all__ = [
+     "fp8_e4m3",
+     "fp8_e5m2",
+     "mxfp8_e4m3",
++    "mxfp8_e5m2",
+     "mxfp4",
+     "mxe8m0",
+     "nvfp4",
+diff --git a/axnn/axnn/dsl/api/lang/quantize.py b/axnn/axnn/dsl/api/lang/quantize.py
+new file mode 100644
+index 0000000000..f75dcd732d
+--- /dev/null
++++ b/axnn/axnn/dsl/api/lang/quantize.py
+@@ -0,0 +1,34 @@
++from typing import Optional
++
++from axnn.dsl import util
++from axnn.dsl.dtype import typing_dtype
++from axnn.dsl.util import DslTensor as Tensor
++from axnn.opset.datatype import DType
++
++
++def quantize(
++    x: Tensor, *, format: typing_dtype, r: Optional[Tensor] = None, r_scale: Optional[Tensor] = None
++) -> tuple[Tensor, Tensor]:
++    """Quantize finite BF16 values to NVFP4, MXFP4, or MXFP8 in last-axis groups.
++
++    NVFP4 uses one E4M3 scale per 16 values and unit global scale. MX uses one
++    E8M0 scale per 32 values, stored as a UINT8 exponent byte. FP4 output packs
++    the even channel into the low nibble. The last axis must contain complete
++    groups. Optional destination tensors receive the payload and scale directly.
++    """
++    return util.op_convert(
++        "AxBlockQuantize",
++        {"format": DType(format).typename},
++        {"x": x},
++        {"r": r, "r_scale": r_scale},
++        outputs_key_order=("r", "r_scale"),
++    )
++
++
++def dequantize(x: Tensor, scale: Tensor, *, format: typing_dtype, r: Optional[Tensor] = None) -> Tensor:
++    """Decode the supplied block-scaled payload and runtime scales to BF16.
++
++    Payloads accept raw UINT8 storage or their corresponding floating dtype.
++    E8M0 scales accept UINT8 or MXE8M0. The optional destination has the unpacked shape.
++    """
++    return util.op_convert("AxBlockDequantize", {"format": DType(format).typename}, {"x": x, "scale": scale}, {"r": r})
+diff --git a/axnn/axnn/dsl/api/lang/sum.py b/axnn/axnn/dsl/api/lang/sum.py
+index 81fb660fe8..249caf6a58 100644
+--- a/axnn/axnn/dsl/api/lang/sum.py
++++ b/axnn/axnn/dsl/api/lang/sum.py
+@@ -5,6 +5,15 @@ from axnn.dsl.dtype import typing_dtype
+ from axnn.dsl.util import DslTensor as Tensor
+ 
+ 
++def lut_relu_sum(x: Tensor, *, shift: int, r: Optional[Tensor] = None) -> Tensor:
++    """Sum four heads after approximate ReLU on an unsigned 24-bit fixed-point grid.
++
++    Input is finite BF16 or FP32 [rows, 4, width] with width divisible by 16.
++    The grid has ``shift`` fractional bits. The output is FP32 [rows, width].
++    """
++    return util.op_convert("AxLutReluSum", {"shift": shift}, {"x": x}, {"r": r})
++
++
+ def sum(
+     x: Tensor,
+     *,
+diff --git a/axnn/axnn/dsl/api/lang/topk.py b/axnn/axnn/dsl/api/lang/topk.py
+index e4e9f81410..d68dce4d8b 100644
+--- a/axnn/axnn/dsl/api/lang/topk.py
++++ b/axnn/axnn/dsl/api/lang/topk.py
+@@ -1,4 +1,4 @@
+-from typing import Iterator, Optional
++from typing import Iterator, Optional, Union
+ 
+ from axnn.dsl import util
+ from axnn.dsl.util import DslTensor as Tensor
+@@ -11,7 +11,8 @@ def topk(
+     dim: Optional[int] = -1,
+     r_values: Optional[Tensor] = None,
+     r_indices: Optional[Tensor] = None,
+-) -> Iterator[Tensor]:
++    indices_only: bool = False,
++) -> Union[Iterator[Tensor], Tensor]:
+     """
+     Returns top-k values and indices along a dimension.
+ 
+@@ -21,12 +22,19 @@ def topk(
+         dim: Selection dimension.
+         r_values: Optional values output tensor.
+         r_indices: Optional indices output tensor.
++        indices_only: Return just the indices on AX8860. Requires r_values to be None.
+     Returns:
+-        Top-k values tensor and top-k indices tensor.
++        Values and indices by default, or a single int32 tensor when indices_only is True.
+     """
+     op_type = "AxTopK"
+     attrs = {"k": k, "dim": dim}
+     inputs = {"x": x}
++    if indices_only:
++        if r_values is not None:
++            raise ValueError("r_values cannot be supplied when indices_only=True")
++        attrs["indices_only"] = 1
++        return util.op_convert(op_type, attrs, inputs, {"indices": r_indices})
++
+     outputs = {"values": r_values, "indices": r_indices}
+     outputs_key_order = ["values", "indices"]
+ 
+diff --git a/axnn/axnn/dsl/builder_.py b/axnn/axnn/dsl/builder_.py
+index 84fc30e1e7..fa85a6432d 100644
+--- a/axnn/axnn/dsl/builder_.py
++++ b/axnn/axnn/dsl/builder_.py
+@@ -92,6 +92,7 @@ class KernelBuilder:
+         dump_dsl_perf,
+         dump_path,
+         use_mlir=False,
++        prefer_older_ocm=False,
+     ):
+         """Cache the kernel contract and configuration before recording or execution."""
+         # Kernel signature and recording metadata.
+@@ -120,6 +121,7 @@ class KernelBuilder:
+         self._npu_mode = npu_mode
+         self.be = None
+         self._use_mlir = use_mlir
++        self._prefer_older_ocm = prefer_older_ocm
+         # Captured at each kernel invocation before cache lookup and compilation.
+         self._enable_cross_block_idma_prefetch = True
+         self.ctx_key = ctx.register_kernel(func)
+@@ -185,6 +187,7 @@ class KernelBuilder:
+             self._signature,
+             self._output_parameter_names,
+             self._npu_mode,
++            prefer_older_ocm=self._prefer_older_ocm,
+         )
+ 
+     def __getitem__(self, launch_config):
+@@ -1017,31 +1020,25 @@ class KernelBuilder:
+ 
+         self.gen_all_gt()
+ 
+-        # op 变换前后对分
+         if changed:
+-            for chip_id in range(ctx.chip_num):
+-                for core_id in range(ctx.core_num + 1):
+-                    for name, gt_after in ctx.sub_ctxs[chip_id][core_id].all_gt.items():
+-                        if name in all_gt_before_transform[chip_id][core_id]:
+-                            gt_before = all_gt_before_transform[chip_id][core_id][name]
+-                            if gt_before.dtype in (datatype.mxfp4, datatype.nvfp4):
+-                                gt_before = gt_before.view(np.int8)
+-                                gt_after = gt_after.view(np.int8)
+-                            gt_before = util.np2torch(gt_before).to(torch.float64).reshape(-1)
+-                            gt_after = util.np2torch(gt_after).to(torch.float64).reshape(-1)
+-                            # 权重要求 bit 对齐, 主要是 torch 不允许低比特有误差
+-                            if gt_after.dtype.is_floating_point and torch.finfo(gt_after.dtype).bits <= 8:
+-                                torch.testing.assert_close(gt_before, gt_after, rtol=0, atol=0)
+-                            else:
+-                                all_zero = (
+-                                    gt_before.min() == 0
+-                                    and gt_before.max() == 0
+-                                    and gt_after.min() == 0
+-                                    and gt_after.max() == 0
+-                                )
+-                                min_cos_sim = torch.nn.functional.cosine_similarity(gt_before, gt_after, dim=-1).min()
+-                                if not all_zero and min_cos_sim < 0.99:
+-                                    logger.debug(f"transform check failed: {name}, {min_cos_sim:.3f}")
++            packed_dtypes = (datatype.mxfp4, datatype.nvfp4, datatype.mxfp4_x2, datatype.nvfp4_x2, datatype.mxe8m0)
++            for chip_id, before in enumerate(all_gt_before_transform):
++                for original, sub in zip(before, ctx.sub_ctxs[chip_id]):
++                    for name, transformed in sub.all_gt.items():
++                        if name not in original:
++                            continue
++                        source = original[name]
++                        # Packed storage types cannot all be converted to floats by Torch.
++                        if source.dtype in packed_dtypes:
++                            source = source.view(np.int8)
++                            transformed = transformed.view(np.int8)
++                        x = util.np2torch(source).to(torch.float64).reshape(-1)
++                        y = util.np2torch(transformed).to(torch.float64).reshape(-1)
++                        if not x.any() and not y.any():
++                            continue
++                        similarity = torch.nn.functional.cosine_similarity(x, y, dim=0)
++                        if similarity < 0.99:
++                            logger.debug("transform check failed: {}, {:.3f}", name, similarity)
+         # 开 check 跑 crun 时, pyrun 只需要生成 gt, 到这里结束
+         if self.run_mode == RunMode.CRUN and self.check != Check.NO_CHECK:
+             logger.info("pyrun done")
+@@ -1408,6 +1405,7 @@ class KernelBuilder:
+             opt_level=3,
+             dump_dsl_perf=ctx.dump_dsl_perf,
+             usable_ocm_size=usable_ocm_size,
++            prefer_older_ocm=self._prefer_older_ocm,
+         )
+         cfg.collect_op_profile = self._dump_op_profile or cfg.dump_path is not None
+ 
+diff --git a/axnn/axnn/dsl/builder_onepass.py b/axnn/axnn/dsl/builder_onepass.py
+index d844d5510c..8e9d9dad8d 100644
+--- a/axnn/axnn/dsl/builder_onepass.py
++++ b/axnn/axnn/dsl/builder_onepass.py
+@@ -355,16 +355,19 @@ class _ModelBuild:
+             allocated_tnames.update(shmem_allocs.keys())
+ 
+         # 分配 local ocm, 插入 ddr swap 和碎片整理, 插入 ld weight
+-        allocator_type = self.scheduler.allocator if self.scheduler is not None else _Allocator
++        # Both DSL schedulers can request the round-aware Python placement policy.
++        if self.scheduler is None or cfg.prefer_older_ocm:
++            allocator_type = _Allocator
++            allocator = _Allocator(ocm_size, prefer_older=cfg.prefer_older_ocm)
++        else:
++            allocator_type = self.scheduler.allocator
++            allocator = allocator_type(ocm_size, addr_space="ocm_base")
+         input_deps = self.scheduler.input_deps if self.scheduler is not None else gen_job_in_deps
+         output_deps = self.scheduler.output_deps if self.scheduler is not None else gen_job_out_deps
+-        allocator = allocator_type(ocm_size, addr_space="ocm_base")
+         pinned_live_ranges = block.protected_live_ranges(model_block_graph, jobs)
+         # TODO: glq 当前无用 Job 过滤不理解 BlockGraph，因此保守地保护控制区域内
+         # 所有 Job 的输出；后续应只保护控制张量和真正跨 Block 使用的输出。
+         _, block_tensor_check = block.control_protection(results["jobs"], model_block_graph)
+-        # TODO: glq 当前 swap/move 仍按扁平 Job 顺序插入；控制流触发 swap/move 时，
+-        # 需要根据 BlockGraph 把辅助 Job 放到正确的执行路径。
+         topo_list, g_tensors = ocm_allocate_and_ddr_swap(
+             jobs,
+             topo_list,
+diff --git a/axnn/axnn/dsl/cache.py b/axnn/axnn/dsl/cache.py
+index 982946aa6e..28cd5dcf34 100644
+--- a/axnn/axnn/dsl/cache.py
++++ b/axnn/axnn/dsl/cache.py
+@@ -119,7 +119,7 @@ def _skip_helper_ast(target, internal_distributions):
+     return module_name.startswith(_FRAMEWORK_MODULE_PREFIXES) or _is_external_dependency(target, internal_distributions)
+ 
+ 
+-def create_cache_key_generator(func, signature, output_names, npu_mode):
++def create_cache_key_generator(func, signature, output_names, npu_mode, *, prefer_older_ocm=False):
+     """Initialize the native key generator once, without touching recording contexts."""
+     from axnn.dsl._native import _call
+     from axnn.dsl._native import _load
+@@ -146,6 +146,8 @@ def create_cache_key_generator(func, signature, output_names, npu_mode):
+         output_names,
+         npu_mode,
+     )
++    if prefer_older_ocm:
++        static_fields += ("prefer_older_ocm",)
+     static_hash = xxhash.xxh3_128_digest(json.dumps(static_fields, separators=(",", ":")).encode())
+     # External references stay in Python; Native borrows per-call arguments.
+     return (
+diff --git a/axnn/axnn/dsl/dtype.py b/axnn/axnn/dsl/dtype.py
+index dc15c7a1ec..fde1ddf910 100644
+--- a/axnn/axnn/dsl/dtype.py
++++ b/axnn/axnn/dsl/dtype.py
+@@ -21,6 +21,7 @@ class DslDtype(enum.StrEnum):
+     fp8_e4m3 = "FP8_E4M3"
+     fp8_e5m2 = "FP8_E5M2"
+     mxfp8_e4m3 = "MXFP8_E4M3"
++    mxfp8_e5m2 = "MXFP8_E5M2"
+     mxfp4 = "mxfp4"
+     mxe8m0 = "MXE8M0"
+     nvfp4 = "nvfp4"
+diff --git a/axnn/axnn/dsl/perf_analyzer.py b/axnn/axnn/dsl/perf_analyzer.py
+index 870692386d..be7738a89e 100644
+--- a/axnn/axnn/dsl/perf_analyzer.py
++++ b/axnn/axnn/dsl/perf_analyzer.py
+@@ -1734,10 +1734,19 @@ def _map_jobs_to_operators(
+         core_id = str(job.get("core_id", ""))
+         trace_key = TraceJobKey(core_id, str(job.get("name", "")))
+         job_executions = executions.get(trace_key, [])
++        direct_owner = _owner_key(job)
++        owners = sorted(owner for owner in owners_by_job.get(index, set()) if owner in operators)
+         if not job_executions:
+-            untraced_jobs.append({"core_id": core_id, "name": job.get("name", "")})
++            untraced_jobs.append(
++                {
++                    "core_id": core_id,
++                    "name": trace_key.name,
++                    "owners": [
++                        {"operation": owner[1], "ownership_inferred": direct_owner != owner} for owner in owners
++                    ],
++                }
++            )
+ 
+-        owners = sorted(owner for owner in owners_by_job.get(index, set()) if owner in operators)
+         if not owners:
+             unmapped_jobs.append(job)
+             continue
+@@ -1762,7 +1771,7 @@ def _map_jobs_to_operators(
+                         input_elements=input_elements,
+                         ddr_traffic=execution.ddr_traffic or fallback_traffic,
+                         ddr_from_trace=execution.ddr_traffic is not None,
+-                        ownership_inferred=_owner_key(job) != owner_key,
++                        ownership_inferred=direct_owner != owner_key,
+                         shared_owners=len(owners) > 1,
+                     )
+                 )
+diff --git a/axnn/axnn/dsl/tests/test_block_quantization.py b/axnn/axnn/dsl/tests/test_block_quantization.py
+new file mode 100644
+index 0000000000..9a06da964b
+--- /dev/null
++++ b/axnn/axnn/dsl/tests/test_block_quantization.py
+@@ -0,0 +1,144 @@
++import ml_dtypes
++import numpy as np
++import pytest
++import torch
++
++import axnn.dsl as ax
++
++
++FORMATS = (
++    (ax.nvfp4, 16, ml_dtypes.float4_e2m1fn, ax.uint8, torch.uint8, torch.float8_e4m3fn, 6),
++    (ax.mxfp4, 32, ml_dtypes.float4_e2m1fn, ax.uint8, torch.uint8, torch.uint8, 6),
++    (ax.mxfp8_e4m3, 32, ml_dtypes.float8_e4m3fn, ax.fp8_e4m3, torch.float8_e4m3fn, torch.uint8, 448),
++    (ax.mxfp8_e5m2, 32, ml_dtypes.float8_e5m2, ax.fp8_e5m2, torch.float8_e5m2, torch.uint8, 57344),
++)
++
++
++@pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
++@pytest.mark.parametrize(
++    "fmt,group,element,dsl_payload_dtype,payload_dtype,scale_dtype,max_value",
++    FORMATS,
++    ids=[str(case[0]) for case in FORMATS],
++)
++def test_block_quantize_round_trip(
++    tmp_path, mode, fmt, group, element, dsl_payload_dtype, payload_dtype, scale_dtype, max_value
++):
++    rows, width = 128, 512
++    payload_width = width // 2 if payload_dtype == torch.uint8 else width
++
++    @ax.builder(run_mode=mode, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, payload, scale, decoded):
++        packed = ax.dsl.create_tensor((rows + 1, payload_width), dsl_payload_dtype)
++        scales = ax.dsl.create_tensor((rows + 1, width // group), ax.fp8_e4m3 if fmt == ax.nvfp4 else ax.uint8)
++        keys = ax.dsl.create_tensor((rows + 1, width), ax.bf16)
++        # BF16[rows,width] -> payload[rows,payload_width] and scale[rows,width/group].
++        q, s = ax.dsl.quantize(ax.dsl.load(x), format=fmt, r=packed[1:], r_scale=scales[1:])
++        # Block-scaled payload and scale -> BF16[rows,width].
++        out = ax.dsl.dequantize(q, s, format=fmt, r=keys[1:])
++        ax.dsl.store(q, r=payload)
++        ax.dsl.store(s, r=scale)
++        ax.dsl.store(out, r=decoded)
++        return payload, scale, decoded
++
++    rng = torch.Generator().manual_seed(5320)
++    x = torch.randn((rows, width), generator=rng).bfloat16()
++    x[0, :group] = 0
++    x[0, group : 2 * group] = -max_value
++    x[0, 2 * group : 3 * group] = max_value
++    x[0, 3 * group : 4 * group] = max_value + (2 if max_value < 512 else 256)
++    x[-1, :group] = torch.finfo(torch.bfloat16).max
++    payload = torch.empty((rows, payload_width), dtype=payload_dtype)
++    scale = torch.empty((rows, width // group), dtype=scale_dtype)
++    decoded = torch.empty_like(x)
++    kernel[1, 4](x, payload, scale, decoded)
++
++    data = x.float().numpy().reshape(rows, -1, group)
++    peak = np.abs(data).max(axis=-1)
++    if fmt == ax.nvfp4:
++        expected_scale = np.clip(peak * np.float32(1 / 6), 2**-9, 448).astype(ml_dtypes.float8_e4m3fn)
++        step = expected_scale.astype(np.float32)
++    else:
++        fraction, exponent = np.frexp(np.maximum(peak.astype(np.float64) / max_value, 2.0**-126))
++        exponent = exponent - (fraction == 0.5)
++        expected_scale = (exponent + 127).astype(np.uint8)
++        step = np.exp2(exponent).astype(np.float32)
++    values = np.clip(data / step[..., None], -max_value, max_value).astype(element)
++    codes = values.view(np.uint8).reshape(rows, width)
++    expected_payload = codes[:, ::2] | (codes[:, 1::2] << 4) if payload_dtype == torch.uint8 else codes
++    with np.errstate(over="ignore"):
++        expected_decoded = (values.astype(np.float32) * step[..., None]).reshape(rows, width)
++    np.testing.assert_array_equal(payload.view(torch.uint8).numpy(), expected_payload)
++    np.testing.assert_array_equal(scale.view(torch.uint8).numpy(), expected_scale.view(np.uint8))
++    torch.testing.assert_close(decoded, torch.from_numpy(expected_decoded).bfloat16(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("fmt,group", [(ax.nvfp4, 16), (ax.mxfp4, 32), (ax.mxfp8_e4m3, 32)])
++def test_block_quantize_strided_rows(tmp_path, fmt, group):
++    width = 3 * group
++
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, decoded):
++        rows = ax.dsl.load(x)[:, ::2, group:]
++        # BF16[2,2,width] -> packed payload and block scales.
++        payload, scale = ax.dsl.quantize(rows, format=fmt)
++        keys = ax.dsl.create_tensor((2, 2, width + group), ax.bf16)
++        # Packed payload and block scales -> BF16[2,2,width] in the sliced destination.
++        out = ax.dsl.dequantize(payload, scale, format=fmt, r=keys[:, :, group:])
++        ax.dsl.store(out, r=decoded)
++        return decoded
++
++    x = torch.empty((2, 3, width + group), dtype=torch.bfloat16)
++    x[:] = torch.tensor([0, -1, 2, -3, 4, -6, 2, 0], dtype=torch.bfloat16).repeat((width + group) // 8)
++    y = torch.empty((2, 2, width), dtype=torch.bfloat16)
++    kernel[1, 4](x, y)
++    torch.testing.assert_close(y, x[:, ::2, group:], rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
++@pytest.mark.parametrize("fmt", [ax.mxfp4, ax.mxfp8_e4m3, ax.mxfp8_e5m2])
++def test_dequantize_runtime_payload_and_e8m0(tmp_path, mode, fmt):
++    @ax.builder(run_mode=mode, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, scale, output):
++        # Logical payload[64] and E8M0[2] -> BF16[64].
++        value = ax.dsl.dequantize(ax.dsl.load(x), ax.dsl.load(scale), format=fmt)
++        ax.dsl.store(value, r=output)
++        return output
++
++    if fmt == ax.mxfp4:
++        # Low nibble 1 is 0.5, high nibble C is -2.
++        raw = torch.full((32,), 0xC1, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
++    else:
++        dtype = torch.float8_e4m3fn if fmt == ax.mxfp8_e4m3 else torch.float8_e5m2
++        raw = torch.tensor([0.5, -2] * 32).to(dtype).view(torch.uint8)
++    scale = torch.tensor([126, 129], dtype=torch.uint8).view(torch.float8_e8m0fnu)
++    expected = torch.tensor([0.25, -1] * 16 + [2, -8] * 16, dtype=torch.bfloat16)
++    y = torch.empty_like(expected)
++    kernel[1, 4](raw, scale, y)
++    torch.testing.assert_close(y, expected, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("fmt,group", [(ax.nvfp4, 16), (ax.mxfp4, 32)])
++def test_convert_one_group_to_shared_ocm(tmp_path, fmt, group):
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, output):
++        keys = ax.dsl.create_tensor((2 * group,), ax.bf16, ax.MemoryType.SHARED_OCM)
++        payload, scale = ax.dsl.quantize(ax.dsl.load(x), format=fmt)
++        value = ax.dsl.dequantize(payload, scale, format=fmt, r=keys[group:])
++        ax.dsl.store(value, r=output)
++        return output
++
++    x = torch.tensor([0, -1, 2, -6] * (group // 4), dtype=torch.bfloat16)
++    y = torch.empty_like(x)
++    kernel[1, 4](x, y)
++    torch.testing.assert_close(y, x, rtol=0, atol=0)
++
++
++def test_block_quantize_rejects_partial_group(tmp_path):
++    @ax.builder(run_mode=ax.RunMode.PYRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, output):
++        payload, _ = ax.dsl.quantize(ax.dsl.load(x), format=ax.mxfp4)
++        ax.dsl.store(payload, r=output)
++        return output
++
++    with pytest.raises(ValueError, match="whole groups of 32"):
++        kernel[1, 1](torch.zeros((2, 48), dtype=torch.bfloat16), torch.empty((2, 24), dtype=torch.uint8))
+diff --git a/axnn/axnn/dsl/tests/test_cache.py b/axnn/axnn/dsl/tests/test_cache.py
+index 8fb4dad426..eb1cce9c0c 100644
+--- a/axnn/axnn/dsl/tests/test_cache.py
++++ b/axnn/axnn/dsl/tests/test_cache.py
+@@ -125,6 +125,16 @@ def test_deleted_cache_entry_is_recreated(tmp_path):
+     torch.testing.assert_close(output, x + 1)
+ 
+ 
++def test_ocm_reuse_policy_separates_cached_models(tmp_path):
++    cache = tmp_path / "cache"
++    x, output = torch.arange(64, dtype=torch.float32), torch.empty(64)
++    for options, count in [({}, 1), ({"prefer_older_ocm": True}, 2), ({"prefer_older_ocm": False}, 2)]:
++        kernel = ax.builder(run_mode=ax.RunMode.CRUN, cache_path=cache, dump_path=tmp_path, **options)(affine)
++        kernel[1](x, output)
++        torch.testing.assert_close(output, x + 1)
++        assert len(list(cache.glob("*.compiled.axmodel"))) == count
++
++
+ def test_launch_observes_changed_prefetch_setting(tmp_path, monkeypatch):
+     cache = tmp_path / "cache"
+     kernel = ax.builder(run_mode=ax.RunMode.CRUN, cache_path=cache, dump_path=tmp_path)(affine)
+diff --git a/axnn/axnn/dsl/tests/test_control_flow.py b/axnn/axnn/dsl/tests/test_control_flow.py
+index 21b51f02e6..5342cd5ea5 100644
+--- a/axnn/axnn/dsl/tests/test_control_flow.py
++++ b/axnn/axnn/dsl/tests/test_control_flow.py
+@@ -355,12 +355,64 @@ def run_switch(selector_value, expected_fn):
+     torch.testing.assert_close(expected_fn(a, b, c), out, rtol=0, atol=0)
+ 
+ 
++@ax.builder(run_mode=ax.RunMode.PYRUN, enable_cache=False)
++def switch_constants_kernel(x, selector, out):
++    value = ax.dsl.load(x)
++    index = ax.dsl.load(selector)
++    result = ax.dsl.create_tensor(x.shape, x.dtype)
++
++    def first(operand):
++        ax.dsl.add(operand, ax.dsl.full((1,), ax.int32, 31), r=result)
++        return (result,)
++
++    def second(operand):
++        ax.dsl.add(operand, ax.dsl.full((1,), ax.int32, 47), r=result)
++        return (result,)
++
++    ax.dsl.switch(index, {0: first, 1: second}, value)
++    ax.dsl.store(result, r=out)
++    return out
++
++
++def test_switch_cases_have_independent_constant_snapshots():
++    x = torch.arange(16, dtype=torch.int32)
++    out = torch.empty_like(x)
++    for case, value in enumerate((31, 47)):
++        switch_constants_kernel[1](x, torch.tensor([case], dtype=torch.int32), out)
++        torch.testing.assert_close(out, x + value, rtol=0, atol=0)
++
++
+ def test_switch_crun_from_dsl():
+     run_switch(0, lambda a, b, c: a + b - c)
+     run_switch(1, lambda a, b, c: a - c + b)
+     run_switch(2, lambda a, b, c: a + b + c)
+ 
+ 
++@pytest.mark.parametrize("selector", [0, 1])
++@pytest.mark.parametrize("run_mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
++def test_switch_preserves_program_grid_and_shared_allocations(selector, run_mode):
++    @ax.builder(run_mode=run_mode, enable_cache=False)
++    def kernel(x, choice, output):
++        def branch(values):
++            n = ax.num_programs(0)
++            core = ax.program_id(0)
++            shared = ax.dsl.create_tensor((n,), x.dtype, ax.MemoryType.SHARED_OCM)
++            ax.dsl.load(values[core : core + 1], r=shared[core : core + 1])
++            ax.parallel.pub(shared)
++            ax.parallel.sub(shared)
++            neighbor = (core + 1) % n
++            ax.dsl.store(shared[neighbor : neighbor + 1], r=output[core : core + 1])
++            return (output,)
++
++        ax.dsl.switch(ax.dsl.load(choice), {0: branch, 1: branch}, x)
++        return output
++
++    x = torch.arange(4, dtype=torch.float32)
++    output = torch.empty_like(x)
++    kernel[4, 4](x, torch.tensor([selector], dtype=torch.int32), output)
++    torch.testing.assert_close(output, torch.roll(x, -1))
++
++
+ def test_parallel_op_build_with_switch_layout_dependencies(monkeypatch, tmp_path):
+     @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
+     def kernel(values, selector, output):
+diff --git a/axnn/axnn/dsl/tests/test_lut_relu_sum.py b/axnn/axnn/dsl/tests/test_lut_relu_sum.py
+new file mode 100644
+index 0000000000..bec529c4bc
+--- /dev/null
++++ b/axnn/axnn/dsl/tests/test_lut_relu_sum.py
+@@ -0,0 +1,56 @@
++import pytest
++import torch
++
++import axnn.dsl as ax
++
++
++@pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
++@pytest.mark.parametrize("dtype,shift", [(torch.float32, 11), (torch.bfloat16, 17)])
++def test_lut_relu_sum(tmp_path, mode, dtype, shift):
++    ax.init(chip_num=1)
++
++    @ax.builder(run_mode=mode, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, out):
++        # Use offset, padded rows on both sides of the reduction.
++        data = ax.dsl.load(x)
++        dst = ax.dsl.create_tensor((9, 2064), ax.fp32)
++        y = ax.dsl.lut_relu_sum(data[1:, :, 16:], shift=shift, r=dst[1:, 16:])
++        # Exercise a floating-point consumer before the store converts to the destination dtype.
++        scaled = ax.dsl.mul(y, ax.dsl.full((1,), ax.fp32, 0.5), output_dtype=ax.fp32)
++        ax.dsl.store(scaled + ax.dsl.full((1,), ax.fp32, 1), r=out)
++        return out
++
++    x = (torch.randn((9, 4, 2064), generator=torch.Generator().manual_seed(8860)) * 11).to(dtype)
++    # Halfway ties, the upper interpolation interval and finite saturation.
++    edge = [-1, 0, 0.5, 1.5, 2.5, 3.5, 2**24 - 16384, 2**24 - 16383, 2**24 - 1, 2**25]
++    x[1, :, 16 : 16 + len(edge)] = 0
++    x[1, 0, 16 : 16 + len(edge)] = (torch.tensor(edge) / 2**shift).to(dtype)
++    out = torch.empty(8, 2048)
++    kernel[1, 1](x, out)
++
++    grid = (x[1:, :, 16:].float() * 2**shift).round().clamp(0, 2**24 - 1)
++    grid -= (grid > 2**24 - 16384).float()
++    a, b, c, d = (grid / 2**shift).unbind(1)
++    torch.testing.assert_close(out, ((a + c) + (b + d)) * 0.5 + 1, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize(
++    "shape,dtype,shift",
++    [
++        ((2, 3, 64), torch.float32, 11),
++        ((2, 4, 65), torch.float32, 11),
++        ((2, 4, 64), torch.float16, 11),
++        ((2, 4, 64), torch.float32, -1),
++        ((2, 4, 64), torch.float32, 25),
++    ],
++)
++def test_lut_relu_sum_invalid(tmp_path, shape, dtype, shift):
++    ax.init(chip_num=1)
++
++    @ax.builder(run_mode=ax.RunMode.PYRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, out):
++        ax.dsl.store(ax.dsl.lut_relu_sum(ax.dsl.load(x), shift=shift), r=out)
++        return out
++
++    with pytest.raises(ValueError, match="AxLutReluSum"):
++        kernel[1, 1](torch.zeros(shape, dtype=dtype), torch.empty(shape[0], shape[2]))
+diff --git a/axnn/axnn/dsl/tests/test_range_spill.py b/axnn/axnn/dsl/tests/test_range_spill.py
+new file mode 100644
+index 0000000000..ff092a46f1
+--- /dev/null
++++ b/axnn/axnn/dsl/tests/test_range_spill.py
+@@ -0,0 +1,85 @@
++"""Regression for an OCM tensor that stays live across a runtime Range."""
++
++import pytest
++import torch
++
++import axnn.dsl as ax
++
++
++@pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN], ids=["pyrun", "crun"])
++@pytest.mark.parametrize("trips", [0, 1, 2], ids=["zero", "one", "two"])
++def test_range_preserves_value_spilled_across_loop(mode, trips, tmp_path):
++    @ax.builder(run_mode=mode, enable_cache=False, dump_path=tmp_path)
++    def kernel(source, replacement, stop, loop_buffer, output):
++        saved = ax.dsl.create_tensor(source.shape, source.dtype, name="saved")
++        ax.dsl.load(source, r=saved)
++        index = ax.dsl.zeros((1,), ax.int32)
++        start = ax.dsl.zeros((1,), ax.int32)
++        step = ax.dsl.full((1,), ax.int32, 1)
++
++        def body(_):
++            work = ax.dsl.load(replacement)
++            ax.dsl.store(work, r=loop_buffer)
++            return ()
++
++        ax.dsl.range(index, start, stop, step, body)
++        ax.dsl.store(saved, r=output)
++        return output
++
++    # Two live 4 MiB tensors exceed the core-private OCM budget. The loop
++    # writes its own buffer, while the only consumer of saved follows the loop.
++    shape = (4096, 1024)
++    source = torch.full(shape, 17, dtype=torch.uint8)
++    replacement = torch.full_like(source, 42)
++    loop_buffer = torch.full_like(source, 99)
++    output = torch.empty_like(source)
++    kernel[1](source, replacement, torch.tensor([trips], dtype=torch.int32), loop_buffer, output)
++    torch.testing.assert_close(loop_buffer, replacement if trips else torch.full_like(source, 99), rtol=0, atol=0)
++
++    torch.testing.assert_close(output, source, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("trips", [0, 3], ids=["zero", "multiple"])
++def test_range_reclaims_captured_input_with_no_later_reader(trips, monkeypatch, tmp_path):
++    from axnn.dsl import builder_onepass
++
++    source = torch.full((32, 1024), 17, dtype=torch.uint8)
++    replacement = torch.full((40, 1024), 42, dtype=torch.uint8)
++    loop_buffer = torch.full_like(source, 99)
++    output = torch.empty_like(replacement)
++    allocate = builder_onepass._Allocator.alloc
++    captured_chunks = set()
++    live_at_post_loop_load = []
++
++    def observe_alloc(self, size, *args, **kwargs):
++        if size == replacement.numel():
++            live_at_post_loop_load.append(captured_chunks & self._allocated)
++        result = allocate(self, size, *args, **kwargs)
++        if size == source.numel() and result is not None:
++            captured_chunks.update((chunk.addr, chunk.addr + chunk.size) for chunk in result.chunks)
++        return result
++
++    monkeypatch.setattr(builder_onepass._Allocator, "alloc", observe_alloc)
++
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(source, replacement, stop, loop_buffer, output):
++        captured = ax.dsl.load(source)
++        index = ax.dsl.zeros((1,), ax.int32)
++        start = ax.dsl.zeros((1,), ax.int32)
++        step = ax.dsl.full((1,), ax.int32, 1)
++
++        def body(_):
++            ax.dsl.store(captured, r=loop_buffer)
++            return ()
++
++        ax.dsl.range(index, start, stop, step, body)
++        work = ax.dsl.load(replacement)
++        # add: work [40,1024] U8, step [1] S32 -> work [40,1024] U8.
++        ax.dsl.add(work, step, output_dtype=ax.uint8, r=work)
++        ax.dsl.store(work, r=output)
++        return output
++
++    kernel[1](source, replacement, torch.tensor([trips], dtype=torch.int32), loop_buffer, output)
++    torch.testing.assert_close(loop_buffer, source if trips else torch.full_like(source, 99), rtol=0, atol=0)
++    torch.testing.assert_close(output, replacement + 1, rtol=0, atol=0)
++    assert captured_chunks and live_at_post_loop_load and not live_at_post_loop_load[0]
+diff --git a/axnn/axnn/dsl/tests/test_scatter.py b/axnn/axnn/dsl/tests/test_scatter.py
+new file mode 100644
+index 0000000000..16477f5380
+--- /dev/null
++++ b/axnn/axnn/dsl/tests/test_scatter.py
+@@ -0,0 +1,61 @@
++import pytest
++import torch
++
++import axnn.dsl as ax
++from axnn.backend import get_backend
++from axnn.opset import BuilderHints
++from axnn.opset.tensor import Tensor
++
++
++@pytest.mark.parametrize(
++    "rows,width,num_threads,tile_ends",
++    [
++        (2, 32736, 2, [2]),
++        (2, 32768, 2, [1, 2]),
++        (4, 16384, 4, [2, 4]),
++        (2, 32800, 1, [2]),
++        (4, 32800, 4, [1, 2, 3, 4]),
++        (5, 32800, 2, [3, 5]),
++        (3, 32800, 4, [1, 2, 3]),
++    ],
++)
++def test_scatter_row_tiles_respect_size_and_threads(rows, width, num_threads, tile_ends):
++    bitmap = Tensor("bitmap", (rows, width), "U8")
++    indices = Tensor("indices", (rows, 32), "S32")
++    updates = Tensor("updates", (rows, 32), "U8")
++    result = get_backend("AX8860").build(
++        "scatter",
++        {"dim": 1, "output_dtype": bitmap.dtype},
++        {"x": bitmap, "indices": indices, "updates": updates},
++        {"r": bitmap},
++        builder_hints=BuilderHints(num_threads=num_threads),
++    )
++    jobs = [job for job in result["jobs"] if getattr(job, "scatter", None) is not None]
++    assert sum(job.scatter.index_num for job in jobs) == rows * 32
++    expected_spans = {(start * width, end * width) for start, end in zip([0, *tile_ends], tile_ends)}
++    assert {job.outputs[0].span() for job in jobs} == expected_spans
++    if len(tile_ends) > 1:
++        assert len(jobs) == len(tile_ends)
++
++
++@pytest.mark.parametrize("rows", [2, 5])
++def test_scatter_row_tiles_preserve_other_row_and_padding(rows, tmp_path):
++    ax.init(chip_num=1)
++
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(indices, updates, output):
++        bitmap = ax.dsl.full(output.shape, ax.uint8, 37)
++        ax.dsl.scatter(ax.dsl.load(updates), ax.dsl.load(indices), dim=-1, r=bitmap)
++        ax.dsl.store(bitmap, r=output)
++        return output
++
++    # Repeat the sentinel index with the same value, as in the QSA bitmap.
++    indices = torch.full((rows, 32), 32768, dtype=torch.int32)
++    indices[:, 0] = torch.arange(rows, dtype=torch.int32)
++    indices[:, 1] = 32799 - torch.arange(rows, dtype=torch.int32)
++    updates = torch.arange(1, rows + 1, dtype=torch.uint8).reshape(rows, 1).repeat(1, 32)
++    output = torch.empty((rows, 32800), dtype=torch.uint8)
++    expected = torch.full_like(output, 37)
++    expected.scatter_(1, indices.long(), updates)
++    kernel[1](indices, updates, output)
++    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+diff --git a/axnn/axnn/dsl/tests/test_tensor_memory.py b/axnn/axnn/dsl/tests/test_tensor_memory.py
+index 0c78b0e5e6..2131e77199 100644
+--- a/axnn/axnn/dsl/tests/test_tensor_memory.py
++++ b/axnn/axnn/dsl/tests/test_tensor_memory.py
+@@ -14,6 +14,33 @@ from axnn.dsl.ctx import ctx
+ from axnn.opset import datatype
+ 
+ 
++def test_crun_packed_fp4_runtime_weight_preserves_bytes(tmp_path):
++    ax.init(chip_num=1)
++
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
++    def kernel(x, weight, scales, output):
++        # BF16 [4, 64] by NVFP4 [64, 64] with E4M3 [64, 4] scales gives FP32 [4, 64].
++        projected = ax.dsl.matmul(
++            ax.dsl.load(x), ax.dsl.load(weight), w_scale=ax.dsl.load(scales), transposed=True, output_dtype=ax.fp32
++        )
++        ax.dsl.store(projected, r=output)
++        return output
++
++    x = torch.arange(256, dtype=torch.float32).reshape(4, 64).remainder(11).bfloat16()
++    codes = torch.arange(64 * 32, dtype=torch.int64).to(torch.uint8).reshape(64, 32)
++    weights = codes.clone().view(torch.float4_e2m1fn_x2)
++    scales = torch.ones((64, 4), dtype=torch.float32).to(torch.float8_e4m3fn)
++    output = torch.empty((4, 64), dtype=torch.float32)
++    magnitudes = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
++    decode = torch.cat((magnitudes, -magnitudes))
++    nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(64, 64).long()
++
++    kernel[1](x, weights, scales, output)
++
++    torch.testing.assert_close(weights.view(torch.uint8), codes, rtol=0, atol=0)
++    torch.testing.assert_close(output, x.float() @ decode[nibbles].T, rtol=0, atol=0)
++
++
+ @pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
+ def test_dtype_view_reinterprets_sliced_tensor(mode, tmp_path):
+     ax.init(chip_num=1)
+@@ -951,14 +978,21 @@ def _spill_kernel(x, output):
+     return output
+ 
+ 
++@pytest.mark.parametrize("prefer_older_ocm", [False, True], ids=["next-fit", "older-first"])
+ @pytest.mark.parametrize("use_mlir", [False, True], ids=["ax", "mlir"])
+ @pytest.mark.parametrize("core_count", [1, 4])
+-def test_multicore_spill_has_disjoint_address_spaces_and_correct_values(tmp_path, core_count, use_mlir):
++def test_multicore_spill_has_disjoint_address_spaces_and_correct_values(
++    tmp_path, core_count, use_mlir, prefer_older_ocm
++):
+     if use_mlir:
+         pytest.importorskip("axnn.dsl.libax_dsl._mlir", exc_type=ModuleNotFoundError)
+-    kernel = ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path, use_mlir=use_mlir)(
+-        _spill_kernel
+-    )
++    kernel = ax.builder(
++        run_mode=ax.RunMode.CRUN,
++        enable_cache=False,
++        dump_path=tmp_path,
++        use_mlir=use_mlir,
++        prefer_older_ocm=prefer_older_ocm,
++    )(_spill_kernel)
+     # Five live 2 MiB inputs exceed the actual core-private OCM budget.
+     # Exercise spilling without overriding the builder's memory environment.
+     width = 1024 * 1024
+diff --git a/axnn/axnn/dsl/tests/test_topk.py b/axnn/axnn/dsl/tests/test_topk.py
+index 1cbd17b47d..2860207f85 100644
+--- a/axnn/axnn/dsl/tests/test_topk.py
++++ b/axnn/axnn/dsl/tests/test_topk.py
+@@ -1,5 +1,6 @@
+ """DSL TopK exact outputs and input preservation."""
+ 
++import json
+ 
+ import numpy as np
+ import pytest
+@@ -61,3 +62,92 @@ def test_topk_preserves_exact_outputs_and_input(tmp_path, shape, k, dim, dtype,
+     np.testing.assert_array_equal(values.float().numpy(), expected_v)
+     torch.testing.assert_close(echo.view(torch.uint8), data.view(torch.uint8), rtol=0, atol=0)
+     torch.testing.assert_close(values.float().signbit(), torch.from_numpy(expected_v).signbit(), rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
++@pytest.mark.parametrize(
++    "shape,k,dim,dtype",
++    [
++        ((2, 257), 1, -1, torch.float32),
++        ((2, 257), 127, -1, torch.float16),
++        ((2, 257), 128, -1, torch.float32),
++        ((2, 257), 129, -1, torch.bfloat16),
++        ((257, 4), 129, 0, torch.float16),
++        ((2, 3, 265), 257, -1, torch.float32),
++        ((8, 1024), 512, -1, torch.float32),
++    ],
++)
++def test_topk_indices_only(tmp_path, mode, shape, k, dim, dtype):
++    @ax.builder(run_mode=mode, enable_cache=False, dump_path=tmp_path)
++    def select(x, output, echo):
++        local = ax.dsl.load(x)
++        # TopK reduces axis dim of x to K and returns only S32 indices.
++        ids = ax.dsl.topk(local, k=k, dim=dim, indices_only=True)
++        ax.dsl.store(ids, r=output)
++        ax.dsl.store(local, r=echo)
++        return output, echo
++
++    data = torch.randint(-4, 5, shape, generator=torch.Generator().manual_seed(8860)).to(dtype)
++    expected = torch.argsort(data.float(), dim=dim, descending=True, stable=True).narrow(dim, 0, k).int()
++    output = torch.empty_like(expected, memory_format=torch.contiguous_format)
++    echo = torch.empty_like(data)
++    select[1](data, output, echo)
++    torch.testing.assert_close(output, expected, rtol=0, atol=0)
++    torch.testing.assert_close(echo, data, rtol=0, atol=0)
++
++
++@pytest.mark.parametrize("mode", [ax.RunMode.PYRUN, ax.RunMode.CRUN])
++@pytest.mark.parametrize("step", [1, 2])
++def test_topk_indices_destination(tmp_path, mode, step):
++    @ax.builder(run_mode=mode, enable_cache=False, dump_path=tmp_path)
++    def select(x, output):
++        local = ax.dsl.load(x)
++        buf = ax.dsl.full((2, 260), ax.int32, -1)
++        # TopK maps [2,257] FP32 to a [2,129] S32 slice with sentinel neighbors.
++        ax.dsl.topk(local, k=129, indices_only=True, r_indices=buf[:, 1 : 1 + step * 129 : step])
++        ax.dsl.store(buf, r=output)
++        return output
++
++    data = torch.arange(514, dtype=torch.float32).reshape(2, 257)
++    expected = torch.full((2, 260), -1, dtype=torch.int32)
++    expected[:, 1 : 1 + step * 129 : step] = torch.topk(data, 129).indices.int()
++    output = torch.empty_like(expected)
++    select[1](data, output)
++    torch.testing.assert_close(output, expected, rtol=0, atol=0)
++
++
++def test_topk_indices_only_rejects_values_destination(tmp_path):
++    @ax.builder(run_mode=ax.RunMode.PYRUN, enable_cache=False, dump_path=tmp_path)
++    def select(x, output):
++        local = ax.dsl.load(x)
++        ids = ax.dsl.topk(local, k=1, indices_only=True, r_values=local[:, :1])
++        ax.dsl.store(ids, r=output)
++        return output
++
++    with pytest.raises(ValueError, match="r_values"):
++        select[1](torch.ones((1, 8)), torch.empty((1, 1), dtype=torch.int32))
++
++
++def test_topk_indices_only_writes_directly(tmp_path):
++    @ax.builder(run_mode=ax.RunMode.CRUN, enable_cache=False, dump_path=tmp_path)
++    def select(x, output):
++        # TopK maps one [1,1024] FP32 row to four disjoint S32 Top128 slices.
++        indices = ax.dsl.topk(ax.dsl.load(x), k=512, indices_only=True)
++        ax.dsl.store(indices, r=output)
++        return output
++
++    data = torch.arange(1024, dtype=torch.float32).reshape(1, -1)
++    output = torch.empty((1, 512), dtype=torch.int32)
++    select[1](data, output)
++    torch.testing.assert_close(output, torch.topk(data, 512).indices.int(), rtol=0, atol=0)
++    trace = json.loads((tmp_path / "simulator_cycle_trace.json").read_text())
++    writes = [
++        event["args"]
++        for event in trace["traceEvents"]
++        if event.get("ph") == "X" and "topk_en = 1" in event.get("args", {}).get("cfg", "")
++    ]
++    assert len(writes) == 4
++    for write in writes:
++        # A single 128-index row takes 16 32-byte beats. Zero-valued fields are omitted.
++        assert "core_ocycles_m1 = 15\n" in write["cfg"]
++        assert "_tr_mixed" not in write["outputs"]
+diff --git a/axnn/axnn/dsl/util.py b/axnn/axnn/dsl/util.py
+index f85df747b4..ac9889d817 100644
+--- a/axnn/axnn/dsl/util.py
++++ b/axnn/axnn/dsl/util.py
+@@ -636,7 +636,8 @@ def np2torch(src: np.ndarray, dst: Optional[torch.Tensor] = None):
+         src = packed_data.view(unpacked_fp4_dtypes[src.dtype])
+ 
+     if dst is not None:
+-        if src.dtype.fields is None:
++        packed_fp4 = dst.dtype == torch.float4_e2m1fn_x2
++        if src.dtype.fields is None and not packed_fp4:
+             try:
+                 # 普通 NumPy dtype 继续使用 copy_ 的数值转换语义，并支持非连续目标。
+                 dst.copy_(torch.from_numpy(src))
+@@ -651,8 +652,11 @@ def np2torch(src: np.ndarray, dst: Optional[torch.Tensor] = None):
+         dst_nbytes = dst.numel() * dst.element_size()
+         if src_bytes.size != dst_nbytes:
+             raise ValueError(f"source has {src_bytes.size} bytes, but destination requires {dst_nbytes} bytes")
+-        src_torch = torch.from_numpy(src_bytes).view(dst.dtype).reshape(dst.shape)
+-        dst.copy_(src_torch)
++        # Torch does not provide copy_ for packed FP4. Copy its uint8 storage
++        # view so the target strides and both nibbles in each byte are retained.
++        storage = dst.view(torch.uint8) if packed_fp4 else dst
++        src_torch = torch.from_numpy(src_bytes).view(storage.dtype).reshape(storage.shape)
++        storage.copy_(src_torch)
+         return dst
+ 
+     # Only tagged storage needs a DSL dtype. Ordinary NumPy arrays, including
+diff --git a/axnn/axnn/opset/block_quantization.py b/axnn/axnn/opset/block_quantization.py
+new file mode 100644
+index 0000000000..4911058fdb
+--- /dev/null
++++ b/axnn/axnn/opset/block_quantization.py
+@@ -0,0 +1,123 @@
++"""Shape and numerical contracts for BF16 block-scaled floating point conversions."""
++
++from dataclasses import dataclass
++
++import numpy as np
++
++from axnn.opset import datatype
++
++
++@dataclass(frozen=True)
++class BlockFormat:
++    group_size: int
++    element_dtype: type
++    scale_dtype: type
++
++    @property
++    def packed(self):
++        return self.element_dtype == datatype.fp4_e2m1
++
++
++FORMATS = {
++    "NVFP4": BlockFormat(16, datatype.fp4_e2m1, datatype.fp8_e4m3),
++    "MXFP4": BlockFormat(32, datatype.fp4_e2m1, np.uint8),
++    "MXFP8_E4M3": BlockFormat(32, datatype.fp8_e4m3, np.uint8),
++    "MXFP8_E5M2": BlockFormat(32, datatype.fp8_e5m2, np.uint8),
++}
++FP4_STORAGE = (np.uint8, datatype.fp4_e2m1, datatype.nvfp4, datatype.mxfp4, datatype.nvfp4_x2, datatype.mxfp4_x2)
++FP8_STORAGE = {
++    datatype.fp8_e4m3: (np.uint8, datatype.fp8_e4m3, datatype.mxfp8_e4m3),
++    datatype.fp8_e5m2: (np.uint8, datatype.fp8_e5m2, datatype.mxfp8_e5m2),
++}
++FP32_MIN_NORMAL = np.finfo(np.float32).tiny
++
++
++def block_format(attrs):
++    name = attrs["format"]
++    fmt = FORMATS.get(name)
++    if fmt is None:
++        raise ValueError(f"unsupported block quantization format: {name}")
++    return fmt
++
++
++def _scale_shape(shape, group_size):
++    if not shape or shape[-1] == 0 or shape[-1] % group_size:
++        raise ValueError(f"the last dimension must contain whole groups of {group_size} elements")
++    return (*shape[:-1], shape[-1] // group_size)
++
++
++def quantize_shape_inference(attrs, inputs):
++    x = inputs["x"]
++    fmt = block_format(attrs)
++    if datatype.DType(x.dtype) != datatype.bf16:
++        raise ValueError("block quantize requires BF16 input")
++    scale_shape = _scale_shape(x.shape, fmt.group_size)
++    payload_dtype = np.uint8 if fmt.packed else fmt.element_dtype
++    payload_shape = (*x.shape[:-1], x.shape[-1] // 2) if fmt.packed else x.shape
++    return {"r": (payload_dtype, payload_shape), "r_scale": (fmt.scale_dtype, scale_shape)}
++
++
++def dequantize_shape_inference(attrs, inputs):
++    x, scale = inputs["x"], inputs["scale"]
++    fmt = block_format(attrs)
++    dtype = datatype.DType(x.dtype)
++    shape = x.shape
++    if fmt.packed:
++        if dtype.nptype not in FP4_STORAGE:
++            raise ValueError("FP4 dequantize requires packed bytes or an FP4 tensor")
++        if shape and dtype.num_bits == 8:
++            shape = (*shape[:-1], shape[-1] * 2)
++    elif dtype.nptype not in FP8_STORAGE[fmt.element_dtype]:
++        raise ValueError(f"dequantize input dtype does not match {attrs['format']}")
++    scale_shape = _scale_shape(shape, fmt.group_size)
++    scale_dtype = datatype.mxe8m0 if fmt.scale_dtype == np.uint8 else fmt.scale_dtype
++    if scale.shape != scale_shape or datatype.DType(scale.dtype).nptype not in (np.uint8, scale_dtype):
++        raise ValueError(f"expected {attrs['format']} scale tensor of shape {scale_shape}")
++    return {"r": (datatype.bf16, shape)}
++
++
++def _flush_subnormals(x):
++    return np.where(np.abs(x) < FP32_MIN_NORMAL, np.copysign(np.float32(0), x), x)
++
++
++def quantize_pyfn(attrs, inputs):
++    x = inputs["x"]
++    fmt = block_format(attrs)
++    blocks = _flush_subnormals(x.astype(np.float32)).reshape(-1, fmt.group_size)
++    peak = np.max(np.abs(blocks), axis=1)
++    max_value = datatype.DType(fmt.element_dtype).max
++    if fmt.scale_dtype == np.uint8:
++        ratio = np.maximum(peak.astype(np.float64) / max_value, FP32_MIN_NORMAL)
++        exponent = np.ceil(np.log2(ratio)).astype(np.int32)
++        scale = (exponent + 127).astype(np.uint8)
++        step = np.ldexp(np.ones_like(peak), exponent)
++    else:
++        scale = np.clip(peak * np.float32(1 / max_value), 2**-9, 448).astype(fmt.scale_dtype)
++        step = scale.astype(np.float32)
++    values = np.clip(blocks / step[:, None], -max_value, max_value).astype(fmt.element_dtype).reshape(x.shape)
++    if fmt.packed:
++        codes = values.view(np.uint8)
++        values = codes[..., ::2] | (codes[..., 1::2] << 4)
++    return {"r": values, "r_scale": scale.reshape(*x.shape[:-1], x.shape[-1] // fmt.group_size)}
++
++
++def dequantize_pyfn(attrs, inputs):
++    x, scale = inputs["x"], inputs["scale"]
++    fmt = block_format(attrs)
++    if fmt.packed:
++        codes = x.view(np.uint8)
++        if datatype.DType(x.dtype).num_bits == 8:
++            codes = np.stack((codes & 15, codes >> 4), axis=-1).reshape(*x.shape[:-1], x.shape[-1] * 2)
++        else:
++            codes = codes & 15
++        values = codes.view(datatype.fp4_e2m1)
++    else:
++        values = x.view(fmt.element_dtype)
++    if fmt.scale_dtype == np.uint8:
++        exponent = scale.view(np.uint8).astype(np.int32) - 127
++        step = _flush_subnormals(np.ldexp(np.ones_like(exponent, dtype=np.float32), exponent))
++    else:
++        step = scale.view(fmt.scale_dtype).astype(np.float32)
++    with np.errstate(over="ignore", invalid="ignore"):
++        product = values.astype(np.float32).reshape(-1, fmt.group_size) * step.reshape(-1, 1)
++    return {"r": _flush_subnormals(product).reshape(values.shape).astype(datatype.bf16)}
+diff --git a/axnn/axnn/opset/ops.py b/axnn/axnn/opset/ops.py
+index 1ddaf56e1c..6b841537b5 100644
+--- a/axnn/axnn/opset/ops.py
++++ b/axnn/axnn/opset/ops.py
+@@ -1,6 +1,6 @@
+ import numpy as np
+ 
+-from axnn.opset import oprdef
++from axnn.opset import block_quantization, oprdef
+ from axnn.opset.shape_inference import *
+ from axnn.opset.tensor_descriptor import descriptor_load_inference
+ from axnn.opset.verification import *
+@@ -217,6 +217,16 @@ Tag = oprdef.Tag
+ )
+ 
+ 
++(
++    oprdef.OprDef("AxLutReluSum")
++    .input("x")
++    .output("r")
++    .attr("shift", types="Int", comment="Fractional bits in the unsigned 24-bit ReLU grid")
++    .setShapeInference(lut_relu_sum_shape_inference)
++    .register()
++)
++
++
+ (
+     oprdef.OprDef("AxReduceSum")
+     .input("x")
+@@ -2624,6 +2634,7 @@ Tag = oprdef.Tag
+     .attr("dim", default=-1, types="Int")
+     .attr("largest", default=1, types="Int")
+     .attr("sorted", default=1, types="Int")
++    .attr("indices_only", default=0, types="Int", comment="Return only the int32 indices")
+     .setShapeInference(AxTopK_shape_inference)
+     .setVerification(AxTopK_verification)
+     .register(),
+@@ -3047,6 +3058,28 @@ Tag = oprdef.Tag
+     .register()
+ )
+ 
++(
++    oprdef.OprDef("AxBlockQuantize")
++    .input("x")
++    .output("r")
++    .output("r_scale")
++    .attr("format", types="Str", comment="Block-scaled payload format")
++    .setShapeInference(block_quantization.quantize_shape_inference)
++    .setPyfn(block_quantization.quantize_pyfn)
++    .register()
++)
++
++(
++    oprdef.OprDef("AxBlockDequantize")
++    .input("x")
++    .input("scale")
++    .output("r")
++    .attr("format", types="Str", comment="Block-scaled payload format")
++    .setShapeInference(block_quantization.dequantize_shape_inference)
++    .setPyfn(block_quantization.dequantize_pyfn)
++    .register()
++)
++
+ import axnn.opset as opset
+ import axnn.opset.reference.activation
+ import axnn.opset.reference.activation_builder
+diff --git a/axnn/axnn/opset/reference/reduce.py b/axnn/axnn/opset/reference/reduce.py
+index 021e99f5c6..3c8e796a99 100644
+--- a/axnn/axnn/opset/reference/reduce.py
++++ b/axnn/axnn/opset/reference/reduce.py
+@@ -18,6 +18,19 @@ split2slices = utils.split2slices
+ split = utils.split
+ 
+ 
++def lut_relu_sum_pyfn(attrs, inputs):
++    # The final endpoint of the identity table saturates at 2**24 - 1.
++    # The upper half of the last 2**15-wide interval therefore rounds down by one.
++    x = inputs["x"].astype(np.float32)
++    grid = np.rint(np.ldexp(x, attrs.shift)).clip(0, np.float32((1 << 24) - 1))
++    grid -= grid > (1 << 24) - (1 << 14)
++    y = np.ldexp(grid, -attrs.shift)
++    return {"r": (y[:, 0] + y[:, 2]) + (y[:, 1] + y[:, 3])}
++
++
++oprdef.Opr("AxLutReluSum").setPyfn(lut_relu_sum_pyfn)
++
++
+ def reduce_wrapper_pyfn(op_type: str):
+     def reduce_common_pyfn(attrs, inputs: Dict[str, np.ndarray]):
+         x = inputs["x"]
+diff --git a/axnn/axnn/opset/reference/switch_case.py b/axnn/axnn/opset/reference/switch_case.py
+index 476a011320..81ac2881fc 100644
+--- a/axnn/axnn/opset/reference/switch_case.py
++++ b/axnn/axnn/opset/reference/switch_case.py
+@@ -30,8 +30,10 @@ def AxSwitch_pyfn(attrs, inputs: typing.Dict[str, np.ndarray]):
+     selected_graph = branches[selector]
+ 
+     all_gt = dict(zip(graph_input_names, operand_values, strict=True))
+-    status = next(gen_gt(selected_graph, all_gt))
+-    assert status == "done", "sync in switch body has not been supported yet"
++    # Allow other cores to publish while this case waits on a collective.
++    for status in gen_gt(selected_graph, all_gt):
++        if status != "done":
++            yield status
+ 
+     body_gts = all_gt.pop(CF_BODY_GTS_KEY, {})
+     res = {f"results.{i}": all_gt[name] for i, name in enumerate(output_names)}
+diff --git a/axnn/axnn/opset/reference/topk.py b/axnn/axnn/opset/reference/topk.py
+index 6af32bd55b..9b171ef751 100644
+--- a/axnn/axnn/opset/reference/topk.py
++++ b/axnn/axnn/opset/reference/topk.py
+@@ -2,30 +2,11 @@ from typing import Dict
+ import numpy as np
+ 
+ from axnn.opset import oprdef
+-from .helper import AttrHandler, gen_axmodel_parser_and_reverter
+ 
+ 
+ def AxTopK_pyfn(attrs, inputs: Dict[str, np.ndarray]):
+     x = inputs["x"].astype(np.float32)
+     dim = attrs["dim"]
+-    dim = dim if dim >= 0 else len(x.shape) + dim
+-
+-    if dim != len(x.shape) - 1:
+-        perm = [i for i in range(len(x.shape))]
+-        perm.pop(dim)
+-        perm.append(dim)
+-        x = np.transpose(x, perm)
+-        _attrs = attrs.copy()
+-        _attrs["dim"] = -1
+-        r = AxTopK_pyfn(_attrs, {"x": x})
+-        perm = [i for i in range(len(x.shape))]
+-        perm.pop(-1)
+-        perm.insert(dim, len(x.shape) - 1)
+-        values = np.transpose(r["values"], perm)
+-        indices = np.transpose(r["indices"], perm)
+-
+-        return {"indices": indices, "values": values}
+-
+     k = attrs["k"]
+     largest = attrs["largest"]
+     sorted = attrs["sorted"]
+@@ -36,28 +17,29 @@ def AxTopK_pyfn(attrs, inputs: Dict[str, np.ndarray]):
+         x *= -1
+     indices_all = np.argsort(x, axis=dim, kind="stable")
+     indices_topk = np.take(indices_all, np.arange(k), axis=dim)
++    indices_topk = indices_topk.astype(np.int32)
++    if attrs.get("indices_only", 0):
++        return {"indices": indices_topk}
++
+     values = np.take_along_axis(x, indices_topk, axis=dim)
+     if largest == 1:
+         values *= -1
+     values = values.astype(inputs["x"].dtype)
+-    indices_topk = indices_topk.astype(np.int32)
+ 
+     return {"indices": indices_topk, "values": values}
+ 
+ 
+-(
+-    oprdef.Opr("AxTopK")
+-    .setPyfn(AxTopK_pyfn)
+-    .setAxModelParserReverter(
+-        *gen_axmodel_parser_and_reverter(
+-            output_mapping=("values", "indices"),
+-            attr_mapping=(
+-                "dim",
+-                "k",
+-                "largest",
+-                AttrHandler("sorted", parser_fn=lambda node_attrs: node_attrs.get("sorted", 1)),
+-            ),
+-            has_output_dtype=False,
+-        ),
+-    )
+-)
++def AxTopK_axmodel_parser(node, params, node_attrs):
++    attrs = AxTopK_axmodel_reverter(node_attrs)
++    keys = ("indices",) if attrs.get("indices_only") else ("values", "indices")
++    return attrs, {"x": node.input[0]}, dict(zip(keys, node.output, strict=True))
++
++
++def AxTopK_axmodel_reverter(attrs):
++    node_attrs = {"dim": attrs["dim"], "k": attrs["k"], "largest": attrs["largest"], "sorted": attrs.get("sorted", 1)}
++    if attrs.get("indices_only"):
++        node_attrs["indices_only"] = 1
++    return node_attrs
++
++
++oprdef.Opr("AxTopK").setPyfn(AxTopK_pyfn).setAxModelParserReverter(AxTopK_axmodel_parser, AxTopK_axmodel_reverter)
+diff --git a/axnn/axnn/opset/shape_inference.py b/axnn/axnn/opset/shape_inference.py
+index dbbadc8ae8..b8339d0253 100644
+--- a/axnn/axnn/opset/shape_inference.py
++++ b/axnn/axnn/opset/shape_inference.py
+@@ -613,6 +613,17 @@ def reduce_shape(attrs, input_shape):
+     return out_shape
+ 
+ 
++def lut_relu_sum_shape_inference(attrs, inputs):
++    x = inputs["x"]
++    if datatype.DType(x.dtype).typename not in ("FP32", "BF16"):
++        raise ValueError("AxLutReluSum requires floating FP32 or BF16 input")
++    if len(x.shape) != 3 or x.shape[1] != 4 or min(x.shape) <= 0 or x.shape[-1] % 16:
++        raise ValueError("AxLutReluSum requires [rows, 4, width] with width divisible by 16")
++    if not isinstance(attrs.shift, int) or not 0 <= attrs.shift <= 24:
++        raise ValueError("AxLutReluSum shift must be an integer in [0, 24]")
++    return {"r": ("FP32", (x.shape[0], x.shape[2]))}
++
++
+ def AxReduce_shape_inference(attrs, inputs):
+     x = inputs["x"]
+     output_dtype = attrs.get("output_dtype") or x.dtype
+@@ -1514,6 +1525,8 @@ def AxTopK_shape_inference(attrs: oprdef.Attrs, inputs: typing.Dict[str, np.ndar
+     output_shape = list(x.shape)
+     output_shape[dim] = k
+ 
++    if attrs.get("indices_only", 0):
++        return {"indices": (np.int32, output_shape)}
+     return {"values": (x.dtype, output_shape), "indices": (np.int32, output_shape)}
+ 
+ 
+diff --git a/axnn/axnn/opset/slice_receptive_fields.py b/axnn/axnn/opset/slice_receptive_fields.py
+index 0cfaf8dcef..548ae388e2 100644
+--- a/axnn/axnn/opset/slice_receptive_fields.py
++++ b/axnn/axnn/opset/slice_receptive_fields.py
+@@ -1992,7 +1992,7 @@ def topk_shape_inference(
+     dim = attrs["dim"]
+     dim = dim if dim >= 0 else dim + len(inputs_spec["x"].shape)
+     x_slices = [slice(None) if d == dim else _slice for d, _slice in enumerate(dst_slices)]
+-    return {"x": x_slices}, {"indices": dst_slices, "values": dst_slices}
++    return {"x": x_slices}, {name: dst_slices for name in outputs_spec}
+ 
+ 
+ @one2one
+diff --git a/axnn/axnn/opset/tiler_reg.py b/axnn/axnn/opset/tiler_reg.py
+index f28ebb04bc..448bb5e689 100644
+--- a/axnn/axnn/opset/tiler_reg.py
++++ b/axnn/axnn/opset/tiler_reg.py
+@@ -632,8 +632,13 @@ def gen_split_func(min_sizes=None, align_sizes=None):
+     ) -> typing.List[typing.Tuple[slice, ...]]:
+ 
+         # for variable number of outputs, like AxSplit, use rs.0
+-        # for AxTopK, use values
+-        output_tensor = outputs_spec.get("r") or outputs_spec.get("rs.0") or outputs_spec.get("values")
++        # AxTopK can omit values when only the indices are requested.
++        output_tensor = (
++            outputs_spec.get("r")
++            or outputs_spec.get("rs.0")
++            or outputs_spec.get("values")
++            or outputs_spec.get("indices")
++        )
+         output_shape = output_tensor.shape
+         slices = [None] * len(dim_weight)
+ 
+@@ -728,7 +733,12 @@ def modify_size_and_gen_split_func(min_sizes=None, align_sizes=None):
+         attrs: Attrs = None,
+         **kwargs,
+     ) -> typing.List[typing.Tuple[slice, ...]]:
+-        output_tensor = outputs_spec.get("r") or outputs_spec.get("rs.0") or outputs_spec.get("values")
++        output_tensor = (
++            outputs_spec.get("r")
++            or outputs_spec.get("rs.0")
++            or outputs_spec.get("values")
++            or outputs_spec.get("indices")
++        )
+         nonlocal min_sizes
+         nonlocal align_sizes
+         # fill gap by repeating min_sizes[1] and align_sizes[1]
+diff --git a/axnn/axnn/opset/topk_test.py b/axnn/axnn/opset/topk_test.py
+new file mode 100644
+index 0000000000..6664afc447
+--- /dev/null
++++ b/axnn/axnn/opset/topk_test.py
+@@ -0,0 +1,39 @@
++"""AxTopK output selection, serialization and tiling."""
++
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++
++from axnn.opset import oprdef, tiler_reg
++
++
++@pytest.mark.parametrize("indices_only", [False, True])
++def test_topk_output_contract(indices_only):
++    definition = oprdef.Opr("AxTopK")
++    attrs = {"k": 129, "dim": -1, "largest": 0}
++    if indices_only:
++        attrs["indices_only"] = 1
++    op = definition(attrs)
++    x = np.arange(4 * 257, dtype=np.float16).reshape(4, 257)
++    inputs = op.build_inputs_spec({"x": x})
++    outputs = op.shapefn(inputs)
++    result = op.pyrun({"x": x})
++    keys = ["indices"] if indices_only else ["values", "indices"]
++    assert list(outputs) == keys
++    assert result.keys() == outputs.keys()
++    np.testing.assert_array_equal(result["indices"], np.tile(np.arange(129, dtype=np.int32), (4, 1)))
++    if not indices_only:
++        np.testing.assert_array_equal(result["values"], x[:, :129])
++
++    node = SimpleNamespace(input=["input"], output=keys)
++    parsed, _, names = definition._axmodel_parser(node, {}, op.get_axmodel_attrs)
++    assert names == {key: key for key in keys}
++    assert parsed == {**attrs, "sorted": 1}
++
++    tiles = tiler_reg.get_tiler("AxTopK").split(oprdef.Attrs(attrs), inputs, outputs, split_num=2)
++    assert len(tiles) == 2
++    for tile in tiles:
++        assert tile.outputs_slice.keys() == outputs.keys()
++        assert tile.inputs_slice["x"][-1].indices(257) == (0, 257, 1)
++        assert tile.outputs_slice["indices"][-1].indices(129) == (0, 129, 1)
+diff --git a/axnn/axnn/opset/verification.py b/axnn/axnn/opset/verification.py
+index 2a4a2d76fa..03733408a2 100644
+--- a/axnn/axnn/opset/verification.py
++++ b/axnn/axnn/opset/verification.py
+@@ -1189,12 +1189,9 @@ def qconcat_verification(attrs, inputs, got, expected, err_msg=None):
+ 
+ 
+ def AxTopK_verification(attrs, inputs, got, expected, err_msg=None):
+-    r_got_v = got["values"].astype(np.float64)
+-    r_expected_v = expected["values"].astype(np.float64)
+-    r_got_i = got["indices"].astype(np.float64)
+-    r_expected_i = expected["indices"].astype(np.float64)
+-    np.testing.assert_allclose(r_got_v, r_expected_v)
+-    np.testing.assert_allclose(r_got_i, r_expected_i)
++    np.testing.assert_array_equal(got["indices"], expected["indices"])
++    if not attrs.get("indices_only", 0):
++        np.testing.assert_allclose(got["values"].astype(np.float64), expected["values"].astype(np.float64))
+ 
+ 
+ def bilinear_interpolate_verification(attrs, inputs, got, expected, err_msg=None):
+diff --git a/axnn/axnn/yasched/config.py b/axnn/axnn/yasched/config.py
+index c55cecdd8d..ac164de849 100644
+--- a/axnn/axnn/yasched/config.py
++++ b/axnn/axnn/yasched/config.py
+@@ -45,6 +45,8 @@ class OnepassConfig:
+     # ldst param 的时候用 RWW，即读一次写多次的方法，避免每次读的 latency
+     # 目前只有 llama 模型有显著效果
+     ld_param_opt: bool = False
++    # Prefer private OCM released before the previous next-fit traversal.
++    prefer_older_ocm: bool = False
+ 
+ 
+ # opt level 暂定
+diff --git a/axnn/axnn/yasched/multicore_pass/jobs_allocation.py b/axnn/axnn/yasched/multicore_pass/jobs_allocation.py
+index e6fc39b31a..667e523527 100644
+--- a/axnn/axnn/yasched/multicore_pass/jobs_allocation.py
++++ b/axnn/axnn/yasched/multicore_pass/jobs_allocation.py
+@@ -54,7 +54,7 @@ def allocate_core_ocm_and_ddr(state, shmem_allocs):
+     state.allocated_tnames.update(shmem_allocs.keys())
+ 
+     ocm_size = state.cfg.usable_ocm_size
+-    allocator = _Allocator(ocm_size, addr_space="ocm_base")
++    allocator = _Allocator(ocm_size, prefer_older=state.cfg.prefer_older_ocm)
+     state.topo_list, state.g_tensors = onepass.ocm_allocate_and_ddr_swap(
+         state.jobs,
+         state.topo_list,
+diff --git a/axnn/axnn/yasched/test_onepass.py b/axnn/axnn/yasched/test_onepass.py
+index 95c65c6918..ad503a3a39 100644
+--- a/axnn/axnn/yasched/test_onepass.py
++++ b/axnn/axnn/yasched/test_onepass.py
+@@ -2054,12 +2054,17 @@ def ocm_allocate_and_ddr_swap(
+ 
+     alloc_providers = collections.defaultdict(list)
+     alloc_consumers = collections.defaultdict(list)
++    producer_blocks = collections.defaultdict(set)
++    block_order = {block.name: i for i, block in enumerate(block_graph.get_blocks())} if block_graph else {}
+     for i, metajob in enumerate(jobs):
+         for name in metajob.input_names:
+             alloc_consumers[name].append(i)
+         for name in metajob.output_names:
+             alloc_providers[name].append(i)
++            if block_order:
++                producer_blocks[name].add(metajob.block)
+     topo = []
++    hoisted_stores = collections.defaultdict(list)
+     on_ocm = []
+     ready_allocs = set()
+     # 记录当前 OCM 常量已在哪些作用域安排 load，同一作用域内可复用。
+@@ -2097,6 +2102,50 @@ def ocm_allocate_and_ddr_swap(
+     for ind, i in enumerate(topo_list):
+         ind2topo_ind[i] = ind
+ 
++    # A protection interval uses job IDs. Expire it after its last job in allocation order.
++    pin_ends = {}
++    release_at = collections.defaultdict(list)
++    for name, ranges in pinned_live_ranges.items():
++        for start, end in ranges:
++            if (start, end) not in pin_ends:
++                pin_ends[start, end] = max(
++                    (ind2topo_ind[i] for i in range(start, end + 1) if i in ind2topo_ind),
++                    default=-1,
++                )
++        last = max((pin_ends[span] for span in ranges), default=-1)
++        if last < 0:
++            continue
++        # Retain the existing one-job deferral for CONV reads.
++        release_pos = last + 1
++        if backend.Kind.CONV in jobs[topo_list[last]].kinds():
++            release_pos += 1
++        if release_pos < len(topo_list):
++            release_at[topo_list[release_pos]].append(name)
++
++    def spill_store_block(name, job):
++        producers = producer_blocks.get(name)
++        if not producers or len(producers) != 1:
++            return job.block
++        source = block_graph.blocks[next(iter(producers))]
++        target = block_graph.blocks[job.block]
++
++        # A preceding sibling BODY executes before the target's whole region,
++        # even when a conditional skips that region or a loop runs zero times.
++        crossed_loop = False
++        while target is not None and target.parent is not source.parent:
++            target = target.parent
++            crossed_loop |= target is not None and target.block_type.is_loop()
++        if not crossed_loop or target is None or block_order[source.name] >= block_order[target.name]:
++            return job.block
++
++        for consumer in alloc_consumers[name]:
++            target = block_graph.blocks[jobs[consumer].block]
++            while target is not None and target.parent is not source.parent:
++                target = target.parent
++            if target is None or block_order[source.name] >= block_order[target.name]:
++                return job.block
++        return source.name
++
+     def try_alloc(name, use_names, job, job_ind):
+         """尝试分配地址, 必要时做swap和碎片整理"""
+         nonlocal topo
+@@ -2185,14 +2234,20 @@ def ocm_allocate_and_ddr_swap(
+                     )
+                     if mv_size <= 10 * size and fake_allocs is not None:  # FIXME
+                         break
++                # Only the initial OCM version is known to reside at its
++                # producer's allocation. A moved version may use a new address.
++                store_block = spill_store_block(orig, job) if n == orig else job.block
+                 indexs = add_ldst_job(
+                     jobs,
+                     be,
+                     sizes,
+                     ldstjob("st", n, f"{orig}_ddr", suffix="swap"),
+-                    job.block,
++                    store_block,
+                 )
+-                topo.extend(indexs)
++                if store_block == job.block:
++                    topo.extend(indexs)
++                else:
++                    hoisted_stores[store_block].extend(indexs)
+                 ddr_allocated.add(f"{orig}_ddr")
+             m_free(n, "n")
+             next_postfix(orig)
+@@ -2281,7 +2336,14 @@ on ocm tensors: {[(n, sizes[del_postfix(n)]) for n in on_ocm]}
+     inplacees = set()  # record inplacee which is not allowed to free
+     tofree = []
+     pre_use = []
+-    for i in track(filter(filter_topo, topo_list), description="add ddr swap...", total=len(topo_list)):
++    for i in track(topo_list, description="add ddr swap...", total=len(topo_list)):
++        # A last reader inside a protected region can leave no later reader to free the buffer.
++        for orig in release_at.get(i, ()):
++            name = add_postfix(orig)
++            if name in on_ocm and not alloc_consumers[orig] and not alloc_providers[orig]:
++                m_free(name, "end of protected lifetime")
++        if not filter_topo(i):
++            continue
+         metajob = jobs[i]
+         # constant_scope 是常量加载记录的分组标签，后面通过它检查当前作用域是否已安排 load。
+         # 顶层 BODY 没有父块，不受外层循环或分支控制，因此共用 None 标签；只要 OCM 分配
+@@ -2401,6 +2463,17 @@ on ocm tensors: {[(n, sizes[del_postfix(n)]) for n in on_ocm]}
+         name_map = get_name_map()
+         metajob.rename_tensor(name_map)
+         topo.append(i)
++    if hoisted_stores:
++        # DDR allocation and dependencies must see the store at its actual
++        # execution point so they keep the snapshot alive from there onward.
++        last_job = {jobs[i].block: i for i in topo if jobs[i].block in hoisted_stores}
++        reordered_topo = []
++        for i in topo:
++            reordered_topo.append(i)
++            body = jobs[i].block
++            if last_job.get(body) == i:
++                reordered_topo.extend(hoisted_stores[body])
++        topo = reordered_topo
+     if g_tensors is not None:
+         g_tensors = {add_postfix(k): v for k, v in g_tensors.items()}
+     return topo, g_tensors
+@@ -3357,7 +3430,7 @@ def results2model_gen(
+         allocated_tnames.update(shmem_allocs.keys())
+ 
+     # OCM 空间分配，按需加入 ddr_swap
+-    allocator = _Allocator(ocm_size, addr_space="ocm_base")
++    allocator = _Allocator(ocm_size, prefer_older=cfg.prefer_older_ocm)
+     topo_list, g_tensors = ocm_allocate_and_ddr_swap(
+         jobs,
+         topo_list,
+@@ -3772,45 +3845,72 @@ class _DDRAlloc:
+ 
+ 
+ class _Allocator:
+-    def __init__(self, max_size: int, addr_space="ocm_base"):
++    _SMALL_REGION = 32 * 1024
++
++    def __init__(self, max_size: int, addr_space="ocm_base", *, prefer_older=False):
+         self.max_size = max_size
+         self._next = 0
+         self._allocated = set()
+         self.addr_space = addr_space
+         self._free_space = max_size
+-        self._small_next = max_size - 32 * 1024
++        self._small_next = max_size - self._SMALL_REGION
++        self._prefer_older = prefer_older
++        self._released_this_round = set()
++        self._released_last_round = set()
+ 
+     def init(self):
+         self._next = 0
+-
+-    def alloc(self, size: int, max_chunk: int = 4, small_opt=True, force=False) -> int:
++        self._released_this_round.clear()
++        self._released_last_round.clear()
++
++    def _advance(self, begin, end):
++        # Age on successful main-pool wrap only. Failed probes and the small
++        # tensor cursor must not make a just-freed range look older.
++        if self._prefer_older and begin < self._next:
++            self._released_last_round, self._released_this_round = self._released_this_round, set()
++        self._next = end
++
++    def _find_excluding(self, size, limit, released):
++        # Partial reuse can make a released span overlap a live allocation.
++        # Search the union in address order, keeping the first fit for wrap.
++        first = None
++        for start, space in self._holes(self._allocated | released, limit):
++            if space < size:
++                continue
++            if first is None:
++                first = start
++            candidate = max(start, self._next)
++            if candidate + size <= start + space:
++                return candidate
++        return first
++
++    def alloc(self, size: int, max_chunk: int = 4, small_opt=True, force=False) -> typing.Optional[backend.Allocation]:
+         A = 32
+         size_aligned = (size + A - 1) // A * A
+         if self._free_space < size_aligned:
+             return None
+         # 优先使用没用过的部分
+         begin = None
+-        bak = 32 * 1024
++        main_end = self.max_size - self._SMALL_REGION
+         small_opt = small_opt and size <= 1024
+         if small_opt:
+             begin = self._find_free(size_aligned, self._small_next, self.max_size)
+             if begin is None:
+-                begin = self._find_free(size_aligned, self.max_size - bak, self.max_size)
++                begin = self._find_free(size_aligned, main_end, self.max_size)
+             if begin is not None:
+                 self._small_next = begin + size_aligned
++        if begin is None and self._prefer_older and not force:
++            # Prefer unused/older ranges, then last round, then ordinary next
++            # fit. Age alone must never trigger a split, move, or DDR spill.
++            if self._released_last_round:
++                recent = self._released_this_round | self._released_last_round
++                begin = self._find_excluding(size_aligned, main_end, recent)
++            if begin is None and self._released_this_round:
++                begin = self._find_excluding(size_aligned, main_end, self._released_this_round)
+         if begin is None:
+-            begin = self._find_free(size_aligned, self._next, self.max_size - bak)
+-        # empty_space = self._empty_space()
+-        # if begin is None:
+-        #     # 最佳匹配
+-        #     empty_space = self._empty_space()
+-        #     for (b, space_size) in empty_space:
+-        #         if space_size >= size:
+-        #             begin = b
+-        #         else:
+-        #             break
++            begin = self._find_free(size_aligned, self._next, main_end)
+         if begin is None:
+-            begin = self._find_free(size_aligned, 0, self.max_size - bak)
++            begin = self._find_free(size_aligned, 0, main_end)
+         # 使用 chunks
+         if begin is None and max_chunk > 1:
+             empty_space = self._empty_space()
+@@ -3825,7 +3925,7 @@ class _Allocator:
+             chunks = sorted(chunks, key=lambda x: x.addr)
+             for chunk in chunks:
+                 self._allocated.add((chunk.addr, chunk.addr + chunk.size))
+-            self._next = chunks[-1].addr + chunks[-1].size
++            self._advance(chunks[0].addr, chunks[-1].addr + chunks[-1].size)
+             self._free_space -= sum([c.size for c in chunks])
+             return backend.Allocation(addr=chunks[0].addr, chunks=chunks, addr_space=self.addr_space)
+         if begin is None and force:
+@@ -3835,8 +3935,8 @@ class _Allocator:
+ 
+         end = begin + size_aligned
+         self._allocated.add((begin, end))
+-        if begin + size_aligned <= self.max_size - bak:
+-            self._next = begin + size_aligned
++        if begin + size_aligned <= main_end:
++            self._advance(begin, begin + size_aligned)
+         self._free_space -= size_aligned
+         return backend.Allocation(addr=begin, chunks=[backend.Chunk(begin, size_aligned)], addr_space=self.addr_space)
+ 
+@@ -3847,17 +3947,20 @@ class _Allocator:
+             self._free_space -= chunk.size
+         return alloc
+ 
++    @staticmethod
++    def _holes(blocks, limit):
++        pos = 0
++        for begin, end in sorted(blocks):
++            if begin >= limit:
++                break
++            if begin > pos:
++                yield pos, begin - pos
++            pos = max(pos, end)
++        if pos < limit:
++            yield pos, limit - pos
++
+     def _empty_space(self) -> typing.List[typing.Tuple[int, int]]:
+-        allocated = sorted(self._allocated)
+-        empty = []
+-        empty_start = 0
+-        # for last empty space
+-        allocated.append((self.max_size, 0))
+-        for begin, end in allocated:
+-            if begin > empty_start:
+-                empty.append((empty_start, begin - empty_start))
+-            empty_start = end
+-        return sorted(empty, key=lambda x: x[1], reverse=True)
++        return sorted(self._holes(self._allocated, self.max_size), key=lambda x: x[1], reverse=True)
+ 
+     def free(self, alloc: backend.Allocation) -> None:
+         for chunk in alloc.chunks:
+@@ -3865,6 +3968,8 @@ class _Allocator:
+             if chunk_block in self._allocated:
+                 self._allocated.remove(chunk_block)
+                 self._free_space += chunk.size
++                if self._prefer_older and chunk.addr < self.max_size - self._SMALL_REGION:
++                    self._released_this_round.add(chunk_block)
+             else:
+                 raise ValueError(f"freeing non-exist block: {alloc.chunks}\nAllocations:\n{sorted(self._allocated)}")
+ 
+diff --git a/axnn/axnn/yasched/tests/test_ocm_reuse.py b/axnn/axnn/yasched/tests/test_ocm_reuse.py
+new file mode 100644
+index 0000000000..c5c5b84e11
+--- /dev/null
++++ b/axnn/axnn/yasched/tests/test_ocm_reuse.py
+@@ -0,0 +1,108 @@
++"""Round-aware placement in the onepass private OCM allocator."""
++
++import pytest
++
++from axnn.yasched.test_onepass import _Allocator
++
++BLOCK = 4096
++RESERVED = 32 * 1024
++
++
++def _wrapped_allocator(prefer_older):
++    # Layout before wrap: [free x3][free][live x2][untouched x2].
++    allocator = _Allocator(8 * BLOCK + RESERVED, prefer_older=prefer_older)
++    head = allocator.alloc(3 * BLOCK)
++    recent = allocator.alloc(BLOCK)
++    allocator.alloc(2 * BLOCK)
++    allocator.free(head)
++    allocator.free(recent)
++    wrapped = allocator.alloc(3 * BLOCK)
++    assert wrapped.addr == 0
++    return allocator, wrapped
++
++
++@pytest.mark.parametrize("prefer_older, expected", [(False, 3), (True, 6)])
++def test_avoid_preceding_traversal(prefer_older, expected):
++    allocator, _ = _wrapped_allocator(prefer_older)
++    # A failed contiguous request must not advance the release history.
++    assert allocator.alloc(3 * BLOCK, max_chunk=1) is None
++    assert allocator.alloc(BLOCK).addr == expected * BLOCK
++
++
++def test_release_ages_after_second_wrap():
++    allocator, wrapped = _wrapped_allocator(True)
++    assert allocator.alloc(BLOCK).addr == 6 * BLOCK
++    allocator.free(wrapped)
++    assert allocator.alloc(2 * BLOCK).addr == 0
++    # Block 2 was freed on the last traversal, block 3 one traversal earlier.
++    assert allocator.alloc(BLOCK).addr == 3 * BLOCK
++
++
++def test_forced_moves_and_compaction_use_first_available_space():
++    allocator, _ = _wrapped_allocator(True)
++    moved = allocator.alloc(BLOCK, force=True, small_opt=False)
++    assert moved.addr == 3 * BLOCK
++    allocator.free(moved)
++    # Starting compaction discards both rounds but keeps the live blocks.
++    allocator.init()
++    assert allocator.alloc(BLOCK).addr == 3 * BLOCK
++
++
++def test_inplace_and_recent_space_stay_available_under_pressure():
++    allocator = _Allocator(4 * BLOCK + RESERVED, prefer_older=True)
++    small = allocator.alloc(32)
++    assert small.addr == 4 * BLOCK
++    a = allocator.alloc(4 * BLOCK, max_chunk=1)
++    allocator.free(a)
++    allocator.alloc_at(a)
++    assert allocator.alloc(BLOCK, max_chunk=1) is None
++    allocator.free(a)
++    # The only feasible span was just freed. Reuse it without forcing a spill.
++    assert allocator.alloc(4 * BLOCK, max_chunk=1).addr == 0
++    assert allocator.free_space == RESERVED - 32
++
++
++def test_freed_chunks_cannot_hide_occupied_ranges():
++    allocator = _Allocator(4 * BLOCK + RESERVED, prefer_older=True)
++    blocks = [allocator.alloc(BLOCK) for _ in range(4)]
++    reserved = allocator.alloc(RESERVED, max_chunk=1, force=True)
++    allocator.free(blocks[0])
++    allocator.free(blocks[2])
++    split = allocator.alloc(2 * BLOCK, max_chunk=2)
++    assert [(c.addr, c.size) for c in split.chunks] == [(0, BLOCK), (2 * BLOCK, BLOCK)]
++    allocator.free(split)
++    allocator.alloc_at(blocks[0])
++    assert allocator.alloc(BLOCK, max_chunk=1).addr == 2 * BLOCK
++    allocator.free(reserved)
++    assert allocator.free_space == RESERVED
++
++
++def test_previous_release_precedes_current_when_no_older_span_fits():
++    allocator, wrapped = _wrapped_allocator(True)
++    assert allocator.alloc(2 * BLOCK).addr == 6 * BLOCK
++    allocator.free(wrapped)
++    # The head was released in this traversal, block 3 in the preceding one.
++    assert allocator.alloc(BLOCK).addr == 3 * BLOCK
++
++
++def test_current_traversal_falls_back_to_next_fit_before_splitting():
++    allocator = _Allocator(4 * BLOCK + RESERVED, prefer_older=True)
++    blocks = [allocator.alloc(BLOCK) for _ in range(4)]
++    for i in (2, 0, 3, 1):
++        allocator.free(blocks[i])
++    # All blocks were released in this traversal. Preserve the cursor order.
++    result = allocator.alloc(2 * BLOCK)
++    assert [(c.addr, c.size) for c in result.chunks] == [(0, 2 * BLOCK)]
++
++
++def test_subrange_released_again_stays_recent():
++    allocator = _Allocator(8 * BLOCK + RESERVED, prefer_older=True)
++    original = allocator.alloc(4 * BLOCK)
++    allocator.alloc(2 * BLOCK)
++    allocator.free(original)
++    part = allocator.alloc(3 * BLOCK)
++    allocator.free(part)
++    # Both releases overlap. A small-pool allocation must not advance the main cursor.
++    assert allocator.alloc(32).addr == 8 * BLOCK
++    assert allocator.alloc(2 * BLOCK).addr == 6 * BLOCK
++    assert allocator.alloc(BLOCK).addr == 3 * BLOCK
+diff --git a/axnn/docs/developer/dsl/modules/api.md b/axnn/docs/developer/dsl/modules/api.md
+index 9d46df7f6f..fdb8f43a04 100644
+--- a/axnn/docs/developer/dsl/modules/api.md
++++ b/axnn/docs/developer/dsl/modules/api.md
+@@ -49,8 +49,9 @@ kernel[1, 1](x, output, weight=weight)
+ | Creation and constants  | `create_tensor`, `zeros`, `ones`, `full`, `from_numpy`                                                      |
+ | Memory and views        | `load`, `store`, `dynamic_ld`, `dynamic_st`, `move`, `reshape`, `transpose`, `expand`, `pad`, `concat`      |
+ | Elementwise arithmetic  | `add`, `sub`, `mul`, `div`, `maximum`, `minimum`, `where`, `clip`, `cast`                                   |
++| Block quantization      | `quantize`, `dequantize`                                                                                    |
+ | Math and activation     | `exp`, `log2`, `sqrt`, `reciprocal`, `sigmoid`, `tanh`, `gelu`, `quick_gelu`, `silu`, `softplus`, `softmax` |
+-| Reduction and selection | `cumsum`, `sum`, `max`, `min`, `argmax`, `argmin`, `topk`, `nonzero`                                        |
++| Reduction and selection | `cumsum`, `sum`, `lut_relu_sum`, `max`, `min`, `argmax`, `argmin`, `topk`, `nonzero`                        |
+ | Indexed movement        | `gather`, `scatter`, `index_select`, `index_add`, `select_scatter`                                          |
+ | Dense and convolution   | `matmul`, `conv`                                                                                            |
+ | Functional control flow | `if_op`, `switch`, `while_loop`, `range`                                                                    |
+@@ -58,6 +59,12 @@ kernel[1, 1](x, output, weight=weight)
+ 
+ `ceil` and `floor` are also public rounding operations. Their inferred result dtype is INT32.
+ 
++`topk(x, k=k, dim=-1)` returns values and INT32 indices. On AX8860,
++`topk(x, k=k, dim=-1, indices_only=True)` returns one INT32 tensor with the
++selected dimension set to `k`. Both modes accept an `r_indices` destination.
++Only the default mode accepts `r_values`, including when the caller discards
++the first Python return value.
++
+ `mul(x, y, high_precision=True, output_dtype=..., r=...)` selects integer arithmetic
+ for signed/unsigned 8/16/32-bit inputs. Output defaults to UINT32, or `r.dtype` when
+ provided. Native 8/16-bit inputs preserve saturating integer output conversion,
+@@ -89,6 +96,30 @@ integer Mul and Add. The integer multiplication builder owns 32-bit decompositio
+ Integer high-precision multiply-subtract and
+ multiply-sum remain excluded from floating-point fusion.
+ 
++### Block Quantization on AX8860
++
++`quantize(x, format=..., r=None, r_scale=None)` takes finite BF16 values and returns
++the payload and scale. `dequantize(payload, scale, format=..., r=None)` multiplies the
++payload by the supplied runtime scale and returns BF16. Optional destinations can
++be on-chip slices of the inferred shape and dtype.
++
++| Format          | Elements per group | Payload dtype and shape | Scale dtype and shape       |
++| --------------- | -----------------: | ----------------------- | --------------------------- |
++| `ax.nvfp4`      |                 16 | UINT8 `[..., K/2]`      | E4M3 `[..., K/16]`          |
++| `ax.mxfp4`      |                 32 | UINT8 `[..., K/2]`      | E8M0 in UINT8 `[..., K/32]` |
++| `ax.mxfp8_e4m3` |                 32 | E4M3 `[..., K]`         | E8M0 in UINT8 `[..., K/32]` |
++| `ax.mxfp8_e5m2` |                 32 | E5M2 `[..., K]`         | E8M0 in UINT8 `[..., K/32]` |
++
++The innermost dimension `K` is contiguous and must contain whole groups. Each FP4 byte
++stores the even channel in the low nibble. Dequantization accepts raw UINT8 or typed
++payloads and E8M0 scales. UINT8 NVFP4 scales are interpreted as raw E4M3 bytes.
++
++NVFP4 quantization uses a unit global scale and converts `amax / 6` to E4M3 with
++a range of `[2**-9, 448]`. MX quantization rounds `amax / max_element` up to an
++E8M0 power of two with a minimum of `2**-126`. Payload conversion uses round to
++nearest even and saturates to the finite format range. TENG flushes BF16 subnormal
++values and E8M0 byte zero to zero. E8M0 byte `0xff` is reserved.
++
+ ## Recording Contract
+ 
+ A normal wrapper performs four actions:
+@@ -264,6 +295,11 @@ such as the while condition or lowered range dispatcher count live in the block
+ | `dump_path`                       | Select the directory for compiled models and debug artifacts        |
+ | `cache_path`                      | Select the directory for reusable compilation cache entries         |
+ | `use_mlir`                        | Select MLIR graph rewriting for this kernel; default is AX          |
++| `prefer_older_ocm`                | Prefer older free ranges in private OCM. Defaults to `False`        |
++
++With `prefer_older_ocm=True`, the Python onepass allocator places private tensors for both AX and
++MLIR scheduling. The scheduler still derives dependencies from the assigned addresses. The option
++leaves shared OCM and DDR placement unchanged.
+ 
+ Caching and correctness checking cannot be enabled together. Performance artifact capture also
+ requires a cache-disabled, single-chip CRUN launch. The public `ax.builder` layer resolves
+diff --git a/axnn/docs/developer/dsl/modules/blocks.md b/axnn/docs/developer/dsl/modules/blocks.md
+index b72cb809c4..22bb6c49d8 100644
+--- a/axnn/docs/developer/dsl/modules/blocks.md
++++ b/axnn/docs/developer/dsl/modules/blocks.md
+@@ -11,6 +11,10 @@ else. SWITCH places cases in ascending value order, including the tail switch ge
+ unrolling. The dispatcher executes the selected branch and continues at the join. Each operation
+ stores only its assigned block name. The BlockGraph owns the block descriptions.
+ 
++Switch cases use the caller's program grid and chip-wide SHOCM allocation order. During
++PyRun, a case waiting on a tensor publication yields to the other cores and resumes when
++the matching publication round completes.
++
+ With `use_mlir=True`, native MLIR control regions determine BODY boundaries and the tensor
+ aliases that cross them. The C++ passes rewrite Range regions before the bridge materializes
+ their final BlockGraph structure. The bridge retains the recorded DSL operator metadata, tensor
+@@ -53,6 +57,12 @@ Explicit DSL constant loads kept for cross-region reuse pin their private OCM al
+ producing Job through the last consuming Job. A loop extends that protection through its backedge
+ when it reads the captured value on each iteration.
+ 
++When an OCM allocation inside a loop evicts a tensor whose original version was produced
++in a preceding BODY, the allocator can save that version at the end of the producing BODY.
++It uses this placement when that BODY also precedes every remaining consumer on all paths.
++The DDR allocation order includes the earlier store, so the snapshot stays live through the
++reload even if the loop body is skipped or reuses the OCM address across iterations.
++
+ ## Graph-to-job handoff
+ 
+ DSL `builder_onepass.graph2results()` takes the finalized graph plus its independent BlockGraph.
+diff --git a/axnn/docs/developer/dsl/modules/cache.md b/axnn/docs/developer/dsl/modules/cache.md
+index ddcd77ff28..a9d99fa035 100644
+--- a/axnn/docs/developer/dsl/modules/cache.md
++++ b/axnn/docs/developer/dsl/modules/cache.md
+@@ -17,7 +17,9 @@ and resolved external values. Its C++ `ArgumentPlan` stores declared parameter n
+ and registered default references. Python collects source ASTs, dependency versions, toolchain identity,
+ the resolved NPU mode, and the schema tag once. Together with the declared parameter and return names,
+ Python serializes these static fields as compact JSON and hashes them with
+-XXH3-128. Serialization depends on field values, without encoding Python object-sharing identities.
++XXH3-128. Enabling `prefer_older_ocm` adds a tag to these fields so the two private OCM placement
++policies use separate cache entries. Serialization depends on field values, without encoding
++Python object-sharing identities.
+ The schema tag includes parallel floating-point NMC, control-selector lifetime, and shared
+ input reuse across BODY regions, so cached programs retain these scheduling and allocation contracts.
+ The C++ constructor receives only the 16-byte digest for this static data;
+diff --git a/axnn/docs/developer/dsl/modules/perf-analyzer.md b/axnn/docs/developer/dsl/modules/perf-analyzer.md
+index 495f8c9fba..0f4b05a591 100644
+--- a/axnn/docs/developer/dsl/modules/perf-analyzer.md
++++ b/axnn/docs/developer/dsl/modules/perf-analyzer.md
+@@ -218,6 +218,8 @@ Operation and Job IO retain graph tensor names. Partial views include the resolv
+ slice. Reshape and squeezed dimensions are mapped back to full-tensor axes through physical
+ strides; a view that cannot be represented as one affine rectangular slice retains its byte
+ offset instead of reporting invalid bounds.
++Each untraced compiled Job retains its Operation owners and whether ownership
++was inferred, so offline consumers can join Jobs that belonged to an unexecuted path.
+ 
+ ### HTML
+ 
+diff --git a/axnn/docs/developer/npu_backend/ax8860/INDEX.md b/axnn/docs/developer/npu_backend/ax8860/INDEX.md
+index 6513b43972..117f00659c 100644
+--- a/axnn/docs/developer/npu_backend/ax8860/INDEX.md
++++ b/axnn/docs/developer/npu_backend/ax8860/INDEX.md
+@@ -31,7 +31,7 @@ Source paths are relative to `axnn/axnn/backend/ax8860/`. Select the most specif
+ - [AX8860 Operator Lowering](modules/oprimpl.md): `oprimpl/`.
+ - [Convolution and MatMul Lowering](modules/oprimpl-convolution.md): `oprimpl/conv1d.py`, `oprimpl/conv_utils.py`, `oprimpl/conv3d.py`, `oprimpl/conv_v2.py`, `oprimpl/conv_common.py`, `oprimpl/convtranspose.py`, `oprimpl/conv_auto_tiler.py`, `oprimpl/conv_constants.py`, `oprimpl/conv_signals.py`, `oprimpl/conv.py`, `oprimpl/conv_opt.py`, `oprimpl/conv_16w.py`, `oprimpl/conv_tile_filters.py`, `oprimpl/dilated_conv.py`, `oprimpl/dynamic_conv.py`, `oprimpl/group_conv.py`, `oprimpl/fc.py`, `oprimpl/matmul.py`, `oprimpl/matmul_lowering.py`.
+ - [Elementwise, Math, and LUT Lowering](modules/oprimpl-math.md): `oprimpl/arithmetic.py`, `oprimpl/activation.py`, `oprimpl/bitop.py`, `oprimpl/elemwise_float.py`, `oprimpl/elemwise_int.py`, `oprimpl/elemwise_unary.py`, `oprimpl/fma.py`, `oprimpl/lut.py`, `oprimpl/pow.py`, `oprimpl/sqrt.py`.
+-- [Reduction and Selection Lowering](modules/oprimpl-reduction.md): `oprimpl/fmr.py`, `oprimpl/exp_sum.py`, `oprimpl/reduce.py`, `oprimpl/reduce_max_sub.py`, `oprimpl/reduce_utils.py`, `oprimpl/trans_reduce.py`, `oprimpl/topk.py`, `oprimpl/cumsum.py`, `oprimpl/softmax.py`.
++- [Reduction and Selection Lowering](modules/oprimpl-reduction.md): `oprimpl/fmr.py`, `oprimpl/exp_sum.py`, `oprimpl/lut_relu_sum.py`, `oprimpl/reduce.py`, `oprimpl/reduce_max_sub.py`, `oprimpl/reduce_utils.py`, `oprimpl/trans_reduce.py`, `oprimpl/topk.py`, `oprimpl/cumsum.py`, `oprimpl/softmax.py`.
+ - [Tensor, Layout, and Spatial Lowering](modules/oprimpl-layout.md): `oprimpl/assign.py`, `oprimpl/broadcast.py`, `oprimpl/df_codec.py`, `oprimpl/dynamic_width_ldst.py`, `oprimpl/gather.py`, `oprimpl/ldst.py`, `oprimpl/meshgrid.py`, `oprimpl/nonzero.py`, `oprimpl/pad.py`, `oprimpl/scatter.py`, `oprimpl/scatternd.py`, `oprimpl/transpose.py`, `oprimpl/bilinear_interp.py`, `oprimpl/blend.py`, `oprimpl/csc.py`, `oprimpl/gridsample.py`, `oprimpl/isp_blend.py`.
+ - [AX8860 Command Transformations](modules/transformations.md): `transformations/`.
+ 
+diff --git a/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-layout.md b/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-layout.md
+index 8faac920e0..b9a8456190 100644
+--- a/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-layout.md
++++ b/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-layout.md
+@@ -13,6 +13,20 @@ so RDMA and WDMA use matching scalar lines. Equal element counts alone do not gu
+ compatible streams because each DMA line is separately aligned to 256 bits. The normalization
+ preserves tensor offsets, physical addresses, and gaps in sliced outputs.
+ 
++`gather.py` splits a two-dimensional, last-axis `AxGatherElements` with an output of
++at most 32 KiB into `min(rows, BuilderHints.num_threads)` balanced row groups when
++both counts exceed one. A single-row group uses the source row's base address and
++local indices to write directly to the destination with one TENG `AxGather`. A
++multi-row group uses the common builder with a single-thread hint to compute index
++offsets within that group. The number of groups is a software tiling limit. OCM
++retries can increase the thread hint beyond the physical TENG count.
++
++The row path requires equal input and index row counts, local OCM tensors, contiguous
++byte-addressable inner elements, and 32-byte-aligned offsets and row pitches. A
++tiler-provided destination sub-offset or
++an output sharing either input's storage uses the common builder. The common builder
++also retains the ordinary Gather tiling policy for larger outputs.
++
+ `transpose.py` combines metadata-only DMA traversal, STREAM reshape hardware, MV fallback, and
+ multi-step decomposition. The STREAM channel-shuffle path requires byte-addressable storage
+ (`num_bits >= 8`) and A256-compatible line/stride geometry; 4-bit channel shuffle is not
+diff --git a/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-math.md b/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-math.md
+index 9e0e7d9985..819f7d5009 100644
+--- a/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-math.md
++++ b/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-math.md
+@@ -1,6 +1,7 @@
+ # Elementwise, Math, and LUT Lowering
+ 
+ - `arithmetic.py`, `activation.py`, `bitop.py`
++- `block_quantization.py`
+ - `elemwise_float.py`, `elemwise_int.py`, `elemwise_unary.py`
+ - `fma.py`, `fmr.py`, `lut.py`, `pow.py`, `sqrt.py`, `exp_sum.py`
+ 
+@@ -53,3 +54,18 @@ FMAFloat hardware `div_en`, with broadcast, offset, output-rounding, and small-c
+ without a reciprocal intermediate. Hardware division requires equal `src_ch_max` values on its two
+ inputs. Broadcasts therefore use full-width PixelRepeat rather than the half-width D2FP repeat
+ optimization used by other floating-point binary operations.
++
++### Block Quantization
++
++`AxBlockQuantize` uses a TENG transpose, absolute value, and maximum reduction in
++one job per tile. NVFP4 computes an E4M3 scale with FMAFloat and uses TENG
++division to normalize the payload. MX constructs the E8M0 scale and multiplies
++the payload by its exact power-of-two reciprocal. The same normalization job
++writes native packed E2M1 or FP8 through FP2D conversion.
++
++`AxBlockDequantize` views packed FP4 as E2M1 channels and uses one TENG job per
++tile. D2FP reads the low-precision payload and block scale, PixelRepeat
++broadcasts the scale within its group, and FMAFloat writes BF16 to the destination.
++The group restart boundary is 16 channels for NVFP4 and 32 for MX. Leading
++dimensions can be tiled across available TENG units while preserving the entire
++innermost group and its storage stride.
+diff --git a/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-reduction.md b/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-reduction.md
+index 3afaff83e6..9af7e8a76f 100644
+--- a/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-reduction.md
++++ b/axnn/docs/developer/npu_backend/ax8860/modules/oprimpl-reduction.md
+@@ -12,6 +12,13 @@ opset tiler keeps the reduced last dimension atomic and splits only outer dimens
+ inputs retain the fused intermediate-memory savings while their independent row tiles can be
+ scheduled across the four TENG instances.
+ 
++`lut_relu_sum.py` partitions rows across TENGs. Each reads a strided view of finite BF16 or
++FP32 `[rows, 4, width]` as `[rows, width/16, 4, 16]`. Input and output lanes must be contiguous.
++An unsigned identity LUT clamps negatives and rounds to a 24-bit grid with `shift` fractional
++bits (0 through 24). The last table endpoint saturates, lowering codes above 2²⁴ − 2¹⁴ by
++one. With linear tails disabled, `topo_lut_reduce=1` feeds these values into a four-head
++FP32 sum in the order `(h0 + h2) + (h1 + h3)`. Each job writes its output rows directly.
++
+ `fmr.py` lowers fused multiply-reduce and fused square-reduce primitives. When `fmr_float` or
+ `fmr_int` has no `y` input, or when `x` and `y` are the same tensor view, the builder routes through
+ `standard_fsr()` and marks `attrs["is_square"] = True`. That flag means "square the original input
+@@ -60,9 +67,14 @@ temporary.
+ 
+ `topk.py` lowers sorted `AxTopK` to DAU Top128 commands. Larger K uses repeated
+ Top128 passes with worst-infinity masking between passes. Non-last axes are
+-transposed and FP16/BF16 inputs are cast to FP32 before selection. Each command
+-writes indices followed by values into a mixed temporary; two final moves
+-materialize the caller's output layouts.
++transposed and FP16/BF16 inputs are cast to FP32 before selection. By default
++DAU mode 2 writes indices followed by values into a mixed temporary. Two final
++moves materialize the caller's output layouts.
++
++With `indices_only=1`, DAU mode 0 writes one S32 vector per row. Each pass
++writes its own K slice directly when the last output axis has unit stride.
++A non-unit last stride requires a compact index buffer and a final layout move.
++Only the index output needs a transpose when selecting a non-last axis.
+ 
+ Between passes, the builder copies the input into a distinct aligned tensor
+ version and scatters the sentinel into selected positions. Integer addition
+diff --git a/axnn/docs/developer/opset/REGISTERED_OPERATORS.md b/axnn/docs/developer/opset/REGISTERED_OPERATORS.md
+index ac379dc456..092a98781f 100644
+--- a/axnn/docs/developer/opset/REGISTERED_OPERATORS.md
++++ b/axnn/docs/developer/opset/REGISTERED_OPERATORS.md
+@@ -54,7 +54,7 @@ reference arithmetic, or builder bindings.
+ ## Scope And Prefixes
+ 
+ - Index source commit: `f223b3dda1af9d99d88c155c61eeacfbb60fdb4a`.
+-- Total registered operators in this index: 482 (209 common/opset operators, 273 backend-registered operators).
++- Total registered operators in this index: 484 (211 common/opset operators, 273 backend-registered operators).
+ - `::OpName` means the `OprDef` registration is outside `axnn/axnn/backend/`.
+ - `${backend}::OpName` means the `OprDef` registration is under `axnn/axnn/backend/<backend>/.`
+ - `Definition` is the only line-number-based field and points at the `OprDef(...)` start line.
+@@ -479,6 +479,40 @@ Tiler:
+ - `shape`: `axnn/axnn/opset/slice_receptive_fields.py:binary_shape_inference`
+ - `attrs`: `axnn/axnn/opset/slice_receptive_fields.py:identity_attrs_inference`
+ 
++### `::AxBlockDequantize`
++
++Definition: `axnn/axnn/opset/ops.py:3062`
++Attributes:
++
++- `format`
++
++Implementation Hooks:
++
++- PyRun / Reference: `axnn/axnn/opset/block_quantization.py:dequantize_pyfn`
++- NaiveBuilder: None
++- ShapeInference: `axnn/axnn/opset/block_quantization.py:dequantize_shape_inference`
++
++Backend Builders:
++
++- `ax8860` -> `axnn/axnn/backend/ax8860/oprimpl/block_quantization.py:dequantize_builder`
++
++### `::AxBlockQuantize`
++
++Definition: `axnn/axnn/opset/ops.py:3051`
++Attributes:
++
++- `format`
++
++Implementation Hooks:
++
++- PyRun / Reference: `axnn/axnn/opset/block_quantization.py:quantize_pyfn`
++- NaiveBuilder: None
++- ShapeInference: `axnn/axnn/opset/block_quantization.py:quantize_shape_inference`
++
++Backend Builders:
++
++- `ax8860` -> `axnn/axnn/backend/ax8860/oprimpl/block_quantization.py:quantize_builder`
++
+ ### `::AxCalculateQuantizationParams`
+ 
+ Definition: `axnn/axnn/opset/ops.py:2148`
+@@ -1435,6 +1469,7 @@ Implementation Hooks:
+ Backend Builders:
+ 
+ - `ax620e` -> `axnn/axnn/backend/ax620e/oprimpl/gather.py:AxGatherElements_builder`
++- `ax8860` -> `axnn/axnn/backend/ax8860/oprimpl/gather.py:gather_elements_builder`
+ 
+ Tiler:
+ 
+@@ -2084,6 +2119,23 @@ Tiler:
+ - `shape`: `axnn/axnn/opset/slice_receptive_fields.py:lut_shape_inference`
+ - `attrs`: `axnn/axnn/opset/slice_receptive_fields.py:identity_attrs_inference`
+ 
++### `::AxLutReluSum`
++
++Definition: `axnn/axnn/opset/ops.py:221`
++Attributes:
++
++- `shift`
++
++Implementation Hooks:
++
++- PyRun / Reference: `axnn/axnn/opset/reference/reduce.py:lut_relu_sum_pyfn`
++- NaiveBuilder: None
++- ShapeInference: `axnn/axnn/opset/shape_inference.py:lut_relu_sum_shape_inference`
++
++Backend Builders:
++
++- `ax8860` -> `axnn/axnn/backend/ax8860/oprimpl/lut_relu_sum.py:builder`
++
+ ### `::AxMRoPE`
+ 
+ Definition: `axnn/axnn/opset/ops.py:1567`
+@@ -5204,6 +5256,7 @@ Attributes:
+ - `dim`
+ - `largest`
+ - `sorted`
++- `indices_only` defaults to 0. Setting it to 1 selects a single S32 indices output on AX8860.
+ 
+ Implementation Hooks:
+ 
+@@ -5211,6 +5264,7 @@ Implementation Hooks:
+ - NaiveBuilder: None
+ - ShapeInference: `axnn/axnn/opset/shape_inference.py:AxTopK_shape_inference`
+ - Verification: `axnn/axnn/opset/verification.py:AxTopK_verification`
++- AXModel parser and reverter: `axnn/axnn/opset/reference/topk.py:AxTopK_axmodel_parser` and `AxTopK_axmodel_reverter`
+ 
+ Backend Builders:
+ 
+diff --git a/axnn/docs/developer/opset/REGISTERED_PYTESTS.md b/axnn/docs/developer/opset/REGISTERED_PYTESTS.md
+index 75afbb3b3d..8baa182a77 100644
+--- a/axnn/docs/developer/opset/REGISTERED_PYTESTS.md
++++ b/axnn/docs/developer/opset/REGISTERED_PYTESTS.md
+@@ -4041,6 +4041,13 @@ Benchmark Test Cases:
+ 
+ Pytest Test Cases:
+ 
++- Pytest Case: [`gather_test.py::test_gather_elements_ocm_rows`](../../../axnn/backend/pytests/gather_test.py)
++  - AX8860 `opcoverage` runs DSL CRUN with 4, 5, or 16 FP32 or S32 source rows and S32 indices.
++  - Checks last-axis selection with repeated and boundary indices, aligned sliced rows,
++    untouched output padding, uneven row groups, and four independent TENG gathers.
++- Pytest Case: [`gather_test.py::test_gather_elements_row_limits`](../../../axnn/backend/pytests/gather_test.py)
++  - AX8860 `opcoverage` checks S32 Gather job counts and total index counts at the
++    thread and row limits, including oversized thread hints and wide outputs.
+ - Pytest Case: [`gather_test.py::test_gather_elements`](../../../axnn/backend/pytests/gather_test.py)
+   Scope: `common backend pytest`
+   Supported Backends: `all`
+diff --git a/axnn/docs/developer/yasched/modules/memory.md b/axnn/docs/developer/yasched/modules/memory.md
+index e709650408..97ecb30566 100644
+--- a/axnn/docs/developer/yasched/modules/memory.md
++++ b/axnn/docs/developer/yasched/modules/memory.md
+@@ -13,6 +13,15 @@ requested size/chunk limit cannot be satisfied. Small allocations preferentially
+ 32-KiB region. `alloc_at()` installs pinned allocations. This is distinct from the contiguous
+ allocators used by slice/ISP scheduling.
+ 
++`OnepassConfig.prefer_older_ocm` enables `_Allocator(..., prefer_older=True)` for private OCM.
++The default is next fit. A traversal ends when a successful allocation wraps the main cursor to
++a lower address. The allocator tracks freed intervals for the current and preceding traversals.
++It first looks for a contiguous fit outside both sets, then allows intervals from the preceding
++traversal. If neither search succeeds, ordinary next fit can also reuse current frees before
++trying a split within the configured chunk limit.
++Failed probes and reserved-region allocations leave the traversal unchanged. Compaction resets
++the history and forced placement bypasses the preference.
++
+ `static_allocator.get_memory_occupied()` estimates occupancy from jobs, assigned EUs, starts,
+ durations, and local/global tensors. It is an analysis function, not a `StaticAllocator` class.
+ 

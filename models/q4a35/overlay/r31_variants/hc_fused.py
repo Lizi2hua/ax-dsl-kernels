@@ -41,6 +41,7 @@ def hc_write_norm(
         ax.dsl.full((1,), ax.fp32, 1),
         output_dtype=ax.fp32,
     ).reshape(branches, hidden)
+    branch_local = branch.shape[0] == (row_stop - row_start) and rows != (row_stop - row_start)
     for start in range(row_start, row_stop, tile):
         stop = min(start + tile, row_stop)
         n = stop - start
@@ -48,9 +49,10 @@ def hc_write_norm(
             ax.dsl.load(residual[start:stop])
             if residual.memory_type == ax.MemoryType.DDR else residual[start:stop]
         )
+        b_sl = slice(start - row_start, stop - row_start) if branch_local else slice(start, stop)
         y = (
-            ax.dsl.load(branch[start:stop])
-            if branch.memory_type == ax.MemoryType.DDR else branch[start:stop]
+            ax.dsl.load(branch[b_sl])
+            if branch.memory_type == ax.MemoryType.DDR else branch[b_sl]
         )
         s = (
             ax.dsl.load(injection[start:stop])
