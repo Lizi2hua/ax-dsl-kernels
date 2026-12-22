@@ -239,6 +239,8 @@ def dspark_main_proj_kv_c4(
     skv_b,
     nkv_b,
     out_mtp_kv,
+    cos0=None,
+    sin0=None,
 ):
     """4-core NPU DSpark tap mean-pool + main_proj + 3-stage MTP KV projection + RMSNorm.
 
@@ -318,6 +320,8 @@ def dspark_main_proj_kv_c4(
             if t_sl.start < t_sl.stop:
                 g_sl = slice(c0 + t_sl.start, c0 + t_sl.stop)
                 kv_n = rmsnorm(kv_shared[t_sl], value(n_st), eps=1e-20)
+                if cos0 is not None and sin0 is not None:
+                    rotate(kv_n, value(cos0[g_sl]), value(sin0[g_sl]), r=kv_n)
                 ax.dsl.store(kv_n.reshape(1, t_sl.stop - t_sl.start, 512), r=out_mtp_kv[st : st + 1, g_sl, :])
 
     return out_mtp_kv

@@ -335,6 +335,7 @@ def attention_prefill_v2_opt(
     opt_proj_slab=256,
     opt_preselected=False,
     opt_ocm_decode_main=True,
+    opt_skip_main_append=False,
 ):
     """Wave-4 Stage-2 non-SWA Prefill Attention (T=128/256): 8x-batched Indexer + ax.dsl.range row loop."""
     rows, _, hidden = residual.shape
@@ -354,7 +355,7 @@ def attention_prefill_v2_opt(
     publish(layer_input)
 
     computes_index = mode in ("full", "publish", "reindex") and not opt_preselected
-    if mode in ("full", "publish"):
+    if mode in ("full", "publish") and not opt_skip_main_append:
         _append_source_batched(
             layer_input,
             pair_a_idx,

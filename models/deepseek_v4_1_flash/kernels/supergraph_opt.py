@@ -308,7 +308,7 @@ def _assert_bank_lt_4gib(*tensors):
             assert nbytes < (1 << 32), f"Bank {t.name} exceeds 4 GiB hard limit: {nbytes}"
 
 
-def make_mtp_3l_super(run_mode: ax.RunMode, dump_path: Path, batched: bool = False):
+def make_mtp_3l_super(run_mode: ax.RunMode, dump_path: Path, batched: bool = False, head_top256: bool = False):
     """Build 3L DSpark MTP + MTP Head Super-Graph (4 launches -> 1 launch).
 
     Input initial state (`residual, incoming_pre, prev_branch, prev_post, prev_comb`) is
@@ -321,8 +321,7 @@ def make_mtp_3l_super(run_mode: ax.RunMode, dump_path: Path, batched: bool = Fal
             dspark_mtp_moe_batched_m5,
         )
 
-    @ax.builder(run_mode=run_mode, enable_cache=False, check=ax.Check.NO_CHECK, dump_path=dump_path)
-    def mtp_3l_super(
+    def _mtp_body(
         residual, incoming_pre, prev_branch, prev_post, prev_comb,
         mid_residual, mid_pre, mid_post, mid_comb, partial_attn,
         residual_out, next_pre, post, comb, partial_moe,
@@ -336,11 +335,16 @@ def make_mtp_3l_super(run_mode: ax.RunMode, dump_path: Path, batched: bool = Fal
         shared_down_b, shared_down_scale_b,
         expert_gate_up_b, expert_gate_up_scale_b,
         expert_down_b, expert_down_scale_b, router_bf16_b,
-        head_norm, head_weight, head_scale, out_logits,
+        head_norm, head_weight, head_scale,
         rank,
+
         even_s1_b, even_s1_a, even_s2_b, even_s2_a,
         odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
         chip_id: int = 0,
+        out_logits=None,
+        out_top256_val=None,
+        out_top256_idx=None,
+        vocab_offset: int = 0,
     ):
         e_cnt = expert_gate_up_b.shape[0] // 3
         _assert_bank_lt_4gib(
@@ -441,14 +445,119 @@ def make_mtp_3l_super(run_mode: ax.RunMode, dump_path: Path, batched: bool = Fal
                 rank=chip_id, parity="odd", streams=streams,
             )
 
+        if head_top256:
+            dsv41_final_mhc_lm_head_c4.func(
+                residual=residual_out, incoming_pre=next_pre,
+                norm_weight=head_norm, head_weight=head_weight, head_scale=head_scale,
+                out_logits=None, local_max_val=None, local_argmax=None, vocab_offset=vocab_offset,
+                prev_branch=partial_moe, prev_post=post, prev_comb=comb,
+                local_topk_val=out_top256_val, local_topk_idx=out_top256_idx, topk_per_core=64,
+            )
+            return out_top256_val, out_top256_idx
         dsv41_final_mhc_lm_head_c4.func(
             residual=residual_out, incoming_pre=next_pre,
             norm_weight=head_norm, head_weight=head_weight, head_scale=head_scale,
-            out_logits=out_logits, local_max_val=None, local_argmax=None, vocab_offset=0,
+            out_logits=out_logits, local_max_val=None, local_argmax=None, vocab_offset=vocab_offset,
             prev_branch=partial_moe, prev_post=post, prev_comb=comb,
         )
         return out_logits
 
+
+    if head_top256:
+        @ax.builder(run_mode=run_mode, enable_cache=False, check=ax.Check.NO_CHECK, dump_path=dump_path)
+        def mtp_3l_super_top256(
+            residual, incoming_pre, prev_branch, prev_post, prev_comb,
+            mid_residual, mid_pre, mid_post, mid_comb, partial_attn,
+            residual_out, next_pre, post, comb, partial_moe,
+            cos, sin, valid,
+            window_kv_b, window_valid_b,
+            a_hc_b, a_hc_scale_b, a_base_b, a_gain_b, a_norm_b,
+            wqa_b, sqa_b, nq_b, wqb_b, sqb_b, wkv_b, skv_b, nkv_b,
+            woa_b, soa_b, wob_b, sob_b, sink_b,
+            m_hc_b, m_base_b, m_gain_b, m_norm_b,
+            router_shared_gate_up_b, router_shared_scale_b, bias_b,
+            shared_down_b, shared_down_scale_b,
+            expert_gate_up_b, expert_gate_up_scale_b,
+            expert_down_b, expert_down_scale_b, router_bf16_b,
+            head_norm, head_weight, head_scale,
+            rank,
+            out_top256_val, out_top256_idx,
+            even_s1_b, even_s1_a, even_s2_b, even_s2_a,
+            odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
+            chip_id: int = 0,
+            vocab_offset: int = 0,
+        ):
+            _mtp_body(
+                residual, incoming_pre, prev_branch, prev_post, prev_comb,
+                mid_residual, mid_pre, mid_post, mid_comb, partial_attn,
+                residual_out, next_pre, post, comb, partial_moe,
+                cos, sin, valid,
+                window_kv_b, window_valid_b,
+                a_hc_b, a_hc_scale_b, a_base_b, a_gain_b, a_norm_b,
+                wqa_b, sqa_b, nq_b, wqb_b, sqb_b, wkv_b, skv_b, nkv_b,
+                woa_b, soa_b, wob_b, sob_b, sink_b,
+                m_hc_b, m_base_b, m_gain_b, m_norm_b,
+                router_shared_gate_up_b, router_shared_scale_b, bias_b,
+                shared_down_b, shared_down_scale_b,
+                expert_gate_up_b, expert_gate_up_scale_b,
+                expert_down_b, expert_down_scale_b, router_bf16_b,
+                head_norm, head_weight, head_scale,
+                rank,
+                even_s1_b, even_s1_a, even_s2_b, even_s2_a,
+                odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
+                chip_id=chip_id, out_logits=None,
+                out_top256_val=out_top256_val, out_top256_idx=out_top256_idx,
+                vocab_offset=vocab_offset,
+            )
+            return out_top256_val, out_top256_idx
+        return mtp_3l_super_top256
+
+    @ax.builder(run_mode=run_mode, enable_cache=False, check=ax.Check.NO_CHECK, dump_path=dump_path)
+    def mtp_3l_super(
+        residual, incoming_pre, prev_branch, prev_post, prev_comb,
+        mid_residual, mid_pre, mid_post, mid_comb, partial_attn,
+        residual_out, next_pre, post, comb, partial_moe,
+        cos, sin, valid,
+        window_kv_b, window_valid_b,
+        a_hc_b, a_hc_scale_b, a_base_b, a_gain_b, a_norm_b,
+        wqa_b, sqa_b, nq_b, wqb_b, sqb_b, wkv_b, skv_b, nkv_b,
+        woa_b, soa_b, wob_b, sob_b, sink_b,
+        m_hc_b, m_base_b, m_gain_b, m_norm_b,
+        router_shared_gate_up_b, router_shared_scale_b, bias_b,
+        shared_down_b, shared_down_scale_b,
+        expert_gate_up_b, expert_gate_up_scale_b,
+        expert_down_b, expert_down_scale_b, router_bf16_b,
+        head_norm, head_weight, head_scale,
+        rank,
+        out_logits,
+        even_s1_b, even_s1_a, even_s2_b, even_s2_a,
+        odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
+        chip_id: int = 0,
+        vocab_offset: int = 0,
+    ):
+        _mtp_body(
+            residual, incoming_pre, prev_branch, prev_post, prev_comb,
+            mid_residual, mid_pre, mid_post, mid_comb, partial_attn,
+            residual_out, next_pre, post, comb, partial_moe,
+            cos, sin, valid,
+            window_kv_b, window_valid_b,
+            a_hc_b, a_hc_scale_b, a_base_b, a_gain_b, a_norm_b,
+            wqa_b, sqa_b, nq_b, wqb_b, sqb_b, wkv_b, skv_b, nkv_b,
+            woa_b, soa_b, wob_b, sob_b, sink_b,
+            m_hc_b, m_base_b, m_gain_b, m_norm_b,
+            router_shared_gate_up_b, router_shared_scale_b, bias_b,
+            shared_down_b, shared_down_scale_b,
+            expert_gate_up_b, expert_gate_up_scale_b,
+            expert_down_b, expert_down_scale_b, router_bf16_b,
+            head_norm, head_weight, head_scale,
+            rank,
+            even_s1_b, even_s1_a, even_s2_b, even_s2_a,
+            odd_s1_b, odd_s1_a, odd_s2_b, odd_s2_a,
+            chip_id=chip_id, out_logits=out_logits,
+            out_top256_val=None, out_top256_idx=None,
+            vocab_offset=vocab_offset,
+        )
+        return out_logits
     return mtp_3l_super
 
 
