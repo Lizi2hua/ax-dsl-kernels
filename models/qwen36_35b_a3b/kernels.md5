@@ -25,7 +25,6 @@ c8c8672462ffa8fd392e83b5fbeba76c     1887504  lm_head.verify16          qwen36_l
 a57df08ea363d6d87774356eaa629a27     4334825  dflash.draft4             qwen36_dflash2_draft_4x8_p512_v248320.axmodel
 31e29b06a1140f3888f9a9f4a282e20a    13167519  mixed.step                qwen36_mixed_step_t256_1blk_s16_256k_fp8kv.axmodel
 3cdcd958db2220e2f970397b804a57fb     7499364  decode.verify.batch4      qwen36_verify_dflash_4x8_1blk_fp32_s16_256k_fp8kv.axmodel
-13b858ec7ff3ea45fc808ac3094cd456     9119415  mixed.step.t128           qwen36_mixed_step_t128_1blk_s16_256k_fp8kv.axmodel
 ca2a3aa52fd389eac8334f9a7b2aeaf8     1966213  prefill.gdn3840           sgl35_gdn3840.axmodel
 481ad5abb148fd37638ea3d8f329e480      755879  prefill.attn3840          sgl35_flash3840.axmodel
 e5c4ce5353b20883c31ee9e33b993193    19656888  decode.verify.mtp         qwen35_verify_t4.axmodel
