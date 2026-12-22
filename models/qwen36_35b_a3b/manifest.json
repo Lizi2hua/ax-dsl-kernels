@@ -19584,6 +19584,2221 @@
           ]
         }
       ]
+    },
+    "decode.verify.mtp": {
+      "file": "qwen35_verify_t4.axmodel",
+      "in": [
+        {
+          "name": "x",
+          "bytes": 16384,
+          "dtype": 9,
+          "shape": [
+            1,
+            4,
+            2048
+          ]
+        },
+        {
+          "name": "position_ids",
+          "bytes": 48,
+          "dtype": 6,
+          "shape": [
+            3,
+            4
+          ]
+        },
+        {
+          "name": "positions",
+          "bytes": 16,
+          "dtype": 6,
+          "shape": [
+            4
+          ]
+        },
+        {
+          "name": "indptr",
+          "bytes": 8,
+          "dtype": 6,
+          "shape": [
+            2
+          ]
+        },
+        {
+          "name": "indices",
+          "bytes": 4096,
+          "dtype": 6,
+          "shape": [
+            1024
+          ]
+        },
+        {
+          "name": "cache_location",
+          "bytes": 32,
+          "dtype": 6,
+          "shape": [
+            4,
+            2
+          ]
+        },
+        {
+          "name": "du",
+          "bytes": 1966080,
+          "dtype": 3,
+          "shape": [
+            4,
+            30,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "dk",
+          "bytes": 983040,
+          "dtype": 9,
+          "shape": [
+            4,
+            30,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "dg",
+          "bytes": 15360,
+          "dtype": 3,
+          "shape": [
+            4,
+            30,
+            32
+          ]
+        },
+        {
+          "name": "pu",
+          "bytes": 1966080,
+          "dtype": 3,
+          "shape": [
+            4,
+            30,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "pk",
+          "bytes": 983040,
+          "dtype": 9,
+          "shape": [
+            4,
+            30,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "pg",
+          "bytes": 15360,
+          "dtype": 3,
+          "shape": [
+            4,
+            30,
+            32
+          ]
+        },
+        {
+          "name": "nprev",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "cqsnap",
+          "bytes": 1474560,
+          "dtype": 9,
+          "shape": [
+            4,
+            30,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "cksnap",
+          "bytes": 1474560,
+          "dtype": 9,
+          "shape": [
+            4,
+            30,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "cvsnap",
+          "bytes": 2949120,
+          "dtype": 9,
+          "shape": [
+            4,
+            30,
+            3,
+            4096
+          ]
+        },
+        {
+          "name": "ntok",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        },
+        {
+          "name": "b0_attn_a_log",
+          "bytes": 1280,
+          "dtype": 3,
+          "shape": [
+            10,
+            32
+          ]
+        },
+        {
+          "name": "b0_attn_dt_bias",
+          "bytes": 640,
+          "dtype": 9,
+          "shape": [
+            10,
+            32
+          ]
+        },
+        {
+          "name": "b0_attn_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_k_conv_state_in",
+          "bytes": 368640,
+          "dtype": 9,
+          "shape": [
+            30,
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_o_norm_w",
+          "bytes": 2560,
+          "dtype": 9,
+          "shape": [
+            10,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_q_conv_state_in",
+          "bytes": 368640,
+          "dtype": 9,
+          "shape": [
+            30,
+            1,
+            3,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_state_in",
+          "bytes": 62914560,
+          "dtype": 3,
+          "shape": [
+            30,
+            1,
+            32,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_v_conv_state_in",
+          "bytes": 737280,
+          "dtype": 9,
+          "shape": [
+            30,
+            1,
+            3,
+            4096
+          ]
+        },
+        {
+          "name": "b0_attn_w_a",
+          "bytes": 327680,
+          "dtype": 15,
+          "shape": [
+            10,
+            32,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_w_a_scale",
+          "bytes": 40960,
+          "dtype": 11,
+          "shape": [
+            10,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_w_a_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_attn_w_b",
+          "bytes": 327680,
+          "dtype": 15,
+          "shape": [
+            10,
+            32,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_w_b_scale",
+          "bytes": 40960,
+          "dtype": 11,
+          "shape": [
+            10,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_w_b_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_attn_w_k",
+          "bytes": 20971520,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_w_k_conv",
+          "bytes": 163840,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b0_attn_w_k_scale",
+          "bytes": 2621440,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_w_k_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_attn_w_o",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            4096
+          ]
+        },
+        {
+          "name": "b0_attn_w_o_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            256
+          ]
+        },
+        {
+          "name": "b0_attn_w_o_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_attn_w_q",
+          "bytes": 20971520,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_w_q_conv",
+          "bytes": 163840,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b0_attn_w_q_scale",
+          "bytes": 2621440,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_w_q_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_attn_w_v",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            4096,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_w_v_conv",
+          "bytes": 327680,
+          "dtype": 9,
+          "shape": [
+            10,
+            4096,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b0_attn_w_v_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            4096,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_w_v_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_attn_w_z",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            4096,
+            2048
+          ]
+        },
+        {
+          "name": "b0_attn_w_z_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            4096,
+            128
+          ]
+        },
+        {
+          "name": "b0_attn_w_z_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_moe_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b0_moe_shared_expert_gate",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1
+          ]
+        },
+        {
+          "name": "b0_moe_w_down",
+          "bytes": 1342177280,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b0_moe_w_gate",
+          "bytes": 2684354560,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            1024,
+            2048
+          ]
+        },
+        {
+          "name": "b0_moe_w_route",
+          "bytes": 10485760,
+          "dtype": 9,
+          "shape": [
+            10,
+            256,
+            2048
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale2_down",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale2_gate",
+          "bytes": 20480,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            2
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale2_route",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale2_shared_expert_mlp_down",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale2_shared_expert_mlp_gate",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale2_shared_expert_mlp_up",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale_down",
+          "bytes": 167772160,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale_gate",
+          "bytes": 335544320,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            1024,
+            128
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale_route",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            1
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale_shared_expert_mlp_down",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale_shared_expert_mlp_gate",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b0_moe_w_scale_shared_expert_mlp_up",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b0_moe_w_shared_expert_mlp_down",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b0_moe_w_shared_expert_mlp_gate",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b0_moe_w_shared_expert_mlp_up",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_a_log",
+          "bytes": 1280,
+          "dtype": 3,
+          "shape": [
+            10,
+            32
+          ]
+        },
+        {
+          "name": "b1_attn_dt_bias",
+          "bytes": 640,
+          "dtype": 9,
+          "shape": [
+            10,
+            32
+          ]
+        },
+        {
+          "name": "b1_attn_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_o_norm_w",
+          "bytes": 2560,
+          "dtype": 9,
+          "shape": [
+            10,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_a",
+          "bytes": 327680,
+          "dtype": 15,
+          "shape": [
+            10,
+            32,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_w_a_scale",
+          "bytes": 40960,
+          "dtype": 11,
+          "shape": [
+            10,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_a_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_attn_w_b",
+          "bytes": 327680,
+          "dtype": 15,
+          "shape": [
+            10,
+            32,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_w_b_scale",
+          "bytes": 40960,
+          "dtype": 11,
+          "shape": [
+            10,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_b_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_attn_w_k",
+          "bytes": 20971520,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_w_k_conv",
+          "bytes": 163840,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b1_attn_w_k_scale",
+          "bytes": 2621440,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_k_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_attn_w_o",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            4096
+          ]
+        },
+        {
+          "name": "b1_attn_w_o_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            256
+          ]
+        },
+        {
+          "name": "b1_attn_w_o_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_attn_w_q",
+          "bytes": 20971520,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_w_q_conv",
+          "bytes": 163840,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b1_attn_w_q_scale",
+          "bytes": 2621440,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_q_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_attn_w_v",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            4096,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_w_v_conv",
+          "bytes": 327680,
+          "dtype": 9,
+          "shape": [
+            10,
+            4096,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b1_attn_w_v_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            4096,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_v_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_attn_w_z",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            4096,
+            2048
+          ]
+        },
+        {
+          "name": "b1_attn_w_z_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            4096,
+            128
+          ]
+        },
+        {
+          "name": "b1_attn_w_z_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_moe_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b1_moe_shared_expert_gate",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1
+          ]
+        },
+        {
+          "name": "b1_moe_w_down",
+          "bytes": 1342177280,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b1_moe_w_gate",
+          "bytes": 2684354560,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            1024,
+            2048
+          ]
+        },
+        {
+          "name": "b1_moe_w_route",
+          "bytes": 10485760,
+          "dtype": 9,
+          "shape": [
+            10,
+            256,
+            2048
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale2_down",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale2_gate",
+          "bytes": 20480,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            2
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale2_route",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale2_shared_expert_mlp_down",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale2_shared_expert_mlp_gate",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale2_shared_expert_mlp_up",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale_down",
+          "bytes": 167772160,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale_gate",
+          "bytes": 335544320,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            1024,
+            128
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale_route",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            1
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale_shared_expert_mlp_down",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale_shared_expert_mlp_gate",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b1_moe_w_scale_shared_expert_mlp_up",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b1_moe_w_shared_expert_mlp_down",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b1_moe_w_shared_expert_mlp_gate",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b1_moe_w_shared_expert_mlp_up",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_a_log",
+          "bytes": 1280,
+          "dtype": 3,
+          "shape": [
+            10,
+            32
+          ]
+        },
+        {
+          "name": "b2_attn_dt_bias",
+          "bytes": 640,
+          "dtype": 9,
+          "shape": [
+            10,
+            32
+          ]
+        },
+        {
+          "name": "b2_attn_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_o_norm_w",
+          "bytes": 2560,
+          "dtype": 9,
+          "shape": [
+            10,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_a",
+          "bytes": 327680,
+          "dtype": 15,
+          "shape": [
+            10,
+            32,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_w_a_scale",
+          "bytes": 40960,
+          "dtype": 11,
+          "shape": [
+            10,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_a_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_attn_w_b",
+          "bytes": 327680,
+          "dtype": 15,
+          "shape": [
+            10,
+            32,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_w_b_scale",
+          "bytes": 40960,
+          "dtype": 11,
+          "shape": [
+            10,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_b_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_attn_w_k",
+          "bytes": 20971520,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_w_k_conv",
+          "bytes": 163840,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b2_attn_w_k_scale",
+          "bytes": 2621440,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_k_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_attn_w_o",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            4096
+          ]
+        },
+        {
+          "name": "b2_attn_w_o_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            256
+          ]
+        },
+        {
+          "name": "b2_attn_w_o_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_attn_w_q",
+          "bytes": 20971520,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_w_q_conv",
+          "bytes": 163840,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b2_attn_w_q_scale",
+          "bytes": 2621440,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_q_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_attn_w_v",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            4096,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_w_v_conv",
+          "bytes": 327680,
+          "dtype": 9,
+          "shape": [
+            10,
+            4096,
+            1,
+            4
+          ]
+        },
+        {
+          "name": "b2_attn_w_v_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            4096,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_v_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_attn_w_z",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            4096,
+            2048
+          ]
+        },
+        {
+          "name": "b2_attn_w_z_scale",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            4096,
+            128
+          ]
+        },
+        {
+          "name": "b2_attn_w_z_scale2",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_moe_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b2_moe_shared_expert_gate",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1
+          ]
+        },
+        {
+          "name": "b2_moe_w_down",
+          "bytes": 1342177280,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b2_moe_w_gate",
+          "bytes": 2684354560,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            1024,
+            2048
+          ]
+        },
+        {
+          "name": "b2_moe_w_route",
+          "bytes": 10485760,
+          "dtype": 9,
+          "shape": [
+            10,
+            256,
+            2048
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale2_down",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale2_gate",
+          "bytes": 20480,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            2
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale2_route",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale2_shared_expert_mlp_down",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale2_shared_expert_mlp_gate",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale2_shared_expert_mlp_up",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale_down",
+          "bytes": 167772160,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale_gate",
+          "bytes": 335544320,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            1024,
+            128
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale_route",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            1
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale_shared_expert_mlp_down",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale_shared_expert_mlp_gate",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b2_moe_w_scale_shared_expert_mlp_up",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b2_moe_w_shared_expert_mlp_down",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b2_moe_w_shared_expert_mlp_gate",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b2_moe_w_shared_expert_mlp_up",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b3_attn_cos_sin_cache",
+          "bytes": 67108864,
+          "dtype": 3,
+          "shape": [
+            1,
+            262144,
+            64
+          ]
+        },
+        {
+          "name": "b3_attn_w_k",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b3_attn_w_norm_attn",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b3_attn_w_norm_k",
+          "bytes": 5120,
+          "dtype": 9,
+          "shape": [
+            10,
+            256
+          ]
+        },
+        {
+          "name": "b3_attn_w_norm_q",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256
+          ]
+        },
+        {
+          "name": "b3_attn_w_o",
+          "bytes": 41943040,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            4096
+          ]
+        },
+        {
+          "name": "b3_attn_w_q",
+          "bytes": 83886080,
+          "dtype": 15,
+          "shape": [
+            10,
+            8192,
+            2048
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale2_k",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale2_o",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale2_q",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale2_v",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale_k",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale_o",
+          "bytes": 5242880,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            256
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale_q",
+          "bytes": 10485760,
+          "dtype": 11,
+          "shape": [
+            10,
+            8192,
+            128
+          ]
+        },
+        {
+          "name": "b3_attn_w_scale_v",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b3_attn_w_v",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b3_attn_w_zeropoint_k",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_zeropoint_o",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_zeropoint_q",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_attn_w_zeropoint_v",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_kv0",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv1",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv2",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv3",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv4",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv5",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv6",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv7",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv8",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_kv9",
+          "bytes": 268435456,
+          "dtype": 11,
+          "shape": [
+            1024,
+            2,
+            256,
+            2,
+            256
+          ]
+        },
+        {
+          "name": "b3_moe_input_norm_w",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048
+          ]
+        },
+        {
+          "name": "b3_moe_shared_expert_gate",
+          "bytes": 40960,
+          "dtype": 9,
+          "shape": [
+            10,
+            2048,
+            1
+          ]
+        },
+        {
+          "name": "b3_moe_w_down",
+          "bytes": 1342177280,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b3_moe_w_gate",
+          "bytes": 2684354560,
+          "dtype": 15,
+          "shape": [
+            10,
+            256,
+            1024,
+            2048
+          ]
+        },
+        {
+          "name": "b3_moe_w_route",
+          "bytes": 10485760,
+          "dtype": 9,
+          "shape": [
+            10,
+            256,
+            2048
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale2_down",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale2_gate",
+          "bytes": 20480,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            2
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale2_route",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale2_shared_expert_mlp_down",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale2_shared_expert_mlp_gate",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale2_shared_expert_mlp_up",
+          "bytes": 320,
+          "dtype": 3,
+          "shape": [
+            10,
+            8
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale_down",
+          "bytes": 167772160,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale_gate",
+          "bytes": 335544320,
+          "dtype": 11,
+          "shape": [
+            10,
+            256,
+            1024,
+            128
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale_route",
+          "bytes": 10240,
+          "dtype": 3,
+          "shape": [
+            10,
+            256,
+            1
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale_shared_expert_mlp_down",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            2048,
+            32
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale_shared_expert_mlp_gate",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b3_moe_w_scale_shared_expert_mlp_up",
+          "bytes": 655360,
+          "dtype": 11,
+          "shape": [
+            10,
+            512,
+            128
+          ]
+        },
+        {
+          "name": "b3_moe_w_shared_expert_mlp_down",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            2048,
+            512
+          ]
+        },
+        {
+          "name": "b3_moe_w_shared_expert_mlp_gate",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        },
+        {
+          "name": "b3_moe_w_shared_expert_mlp_up",
+          "bytes": 5242880,
+          "dtype": 15,
+          "shape": [
+            10,
+            512,
+            2048
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "output",
+          "bytes": 16384,
+          "dtype": 9,
+          "shape": [
+            1,
+            4,
+            2048
+          ]
+        }
+      ]
+    },
+    "gdn.apply.mtp": {
+      "file": "sgl35_gdn_apply.axmodel",
+      "in": [
+        {
+          "name": "state_in",
+          "bytes": 62914560,
+          "dtype": 3,
+          "shape": [
+            1,
+            30,
+            32,
+            128,
+            128
+          ]
+        },
+        {
+          "name": "pu",
+          "bytes": 1966080,
+          "dtype": 3,
+          "shape": [
+            4,
+            30,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "pk",
+          "bytes": 983040,
+          "dtype": 9,
+          "shape": [
+            4,
+            30,
+            32,
+            128
+          ]
+        },
+        {
+          "name": "pg",
+          "bytes": 15360,
+          "dtype": 3,
+          "shape": [
+            4,
+            30,
+            32
+          ]
+        },
+        {
+          "name": "nprev",
+          "bytes": 4,
+          "dtype": 6,
+          "shape": [
+            1
+          ]
+        }
+      ],
+      "out": [
+        {
+          "name": "state_out",
+          "bytes": 62914560,
+          "dtype": 3,
+          "shape": [
+            1,
+            30,
+            32,
+            128,
+            128
+          ]
+        }
+      ]
     }
   },
   "kv_format": "e4m3",
