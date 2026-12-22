@@ -11,11 +11,12 @@ Kept in a dedicated module so all existing Wave-3 & Wave-4 Stage-1 cache keys st
 
 from __future__ import annotations
 
+import os
 import numpy as np
 import axnn.dsl as ax
 from ax_kernels.utils import rmsnorm, token_slice
 
-from ax_kernels.deepseek_v4_1_flash_c4.attention import distributed_projection
+from .linear_opt import distributed_projection, scale2_of, scale_group_of
 from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import (
     BYTE_INDEX_TILE,
     INDEX_TILE,
@@ -40,7 +41,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.common import (
     scalar,
     value,
 )
-from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+from .linear_opt import linear
 
 from .attention_batched_opt import (
     _append_source_batched,
@@ -80,16 +81,13 @@ def _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core: int, barrier_zer
                     xk = ax.dsl.add(xk, barrier_zero_bf16, output_dtype=ax.bf16)
                     first_tile = False
                 wk = ax.dsl.load(woa[oc_l:oc_r, k : k + ic_step])
-                sk = ax.dsl.load(soa[oc_l:oc_r, k // 32 : (k + ic_step) // 32])
-                ax.dsl.matmul(
-                    xk,
-                    wk,
-                    transposed=True,
-                    w_scale=sk,
-                    output_dtype=ax.fp32,
-                    output_add_assign=k > 0,
-                    r=acc,
-                )
+                grp = scale_group_of(soa)
+                s2 = scale2_of(soa)
+                sk = ax.dsl.load(soa[oc_l:oc_r, k // grp : (k + ic_step) // grp])
+                mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=acc)
+                if s2 is not None:
+                    mm_kw["w_scale2"] = s2
+                ax.dsl.matmul(xk, wk, **mm_kw)
             ax.dsl.cast(acc, dtype=ax.bf16, r=latent[:, oc_l:oc_r])
 
 def _batched_select_positions_single_tile(
@@ -103,6 +101,7 @@ def _batched_select_positions_single_tile(
     picks_out,    # [m_q, K] i32
     blocks_out,   # [m_q, BK] i32 or None
     mode: str,
+    global_max_len=None,
 ):
     """Exact N0 batched sparse indexer scoring m_q queries per 512-key DDR load (8x less index DDR!)."""
     m_q, ih, idim = iq_blk.shape
@@ -143,7 +142,8 @@ def _batched_select_positions_single_tile(
 
         one, zero = scalar(1, ax.int32), scalar(0, ax.int32)
         max_len = ax.dsl.max(lengths_blk, dim=0, keepdim=True)  # [1]
-        tiles = ax.dsl.maximum(one, index_quotient(max_len + scalar(tile - 1, ax.int32), tile))
+        tile_ref = global_max_len if global_max_len is not None else max_len
+        tiles = ax.dsl.maximum(one, index_quotient(tile_ref + scalar(tile - 1, ax.int32), tile))
         ids_1d = ax.dsl.from_numpy(np.arange(tile, dtype=np.int32))
         q_flat = iq_blk.reshape(m_q * ih, idim)
         w_bcast = iw_blk.reshape(m_q, ih, 1)
@@ -335,6 +335,7 @@ def attention_prefill_v2_opt(
     opt_proj_slab=256,
     opt_preselected=False,
     opt_ocm_decode_main=True,
+    opt_skip_main_append=False,
 ):
     """Wave-4 Stage-2 non-SWA Prefill Attention (T=128/256): 8x-batched Indexer + ax.dsl.range row loop."""
     rows, _, hidden = residual.shape
@@ -354,7 +355,7 @@ def attention_prefill_v2_opt(
     publish(layer_input)
 
     computes_index = mode in ("full", "publish", "reindex") and not opt_preselected
-    if mode in ("full", "publish"):
+    if mode in ("full", "publish") and not opt_skip_main_append:
         _append_source_batched(
             layer_input,
             pair_a_idx,
@@ -454,7 +455,38 @@ def attention_prefill_v2_opt(
             output_dtype=ax.fp32, oc_tile_size=256,
             **hidden_projection_tiles(layer_input.shape[-1]),
         ) * scalar((iq.shape[-1] * ih) ** -0.5)
-        if mode == "publish" and int(cap_per_seq) > 8192 and loc_rows > 32 and blocks is not None:
+        all_causal_v2 = index_quotient(value(positions) + scalar(1, ax.int32), ratio)
+        all_lens_v2 = all_causal_v2 if valid_lengths is None else ax.dsl.minimum(value(valid_lengths), all_causal_v2)
+        global_max_len_v2 = ax.dsl.max(all_lens_v2, dim=0, keepdim=True)
+        if os.environ.get("AX_ATTN_COMPACT_LONGCTX", "1") != "0" and mode == "reindex" and int(cap_per_seq) > 8192 and blocks is not None:
+            # Compact 1-body range loop for T=128/256 long-ctx reindex_L32 (18 MB -> <1 MB, lockstep 4-core tiles).
+            one_i = scalar(1, ax.int32)
+            zero_i = scalar(0, ax.int32)
+            idx_carry = ax.dsl.full((1,), ax.int32, fill_value=0)
+            def reidx_lane_body(li, dummy):
+                li_1 = li.reshape(1)
+                g1 = ax.dsl.add(li_1, scalar(start, ax.int32), output_dtype=ax.int32)
+                iq1 = ax.dsl.index_select(iq, li_1, dim=0).reshape(*iq.shape[1:])
+                iw1 = ax.dsl.index_select(iw, li_1, dim=0)
+                ln1 = ax.dsl.index_select(lengths, li_1, dim=0)
+                bk_in = ax.dsl.index_select(blocks, g1, dim=0)
+                pk1 = ax.dsl.create_tensor((1, selected.shape[-1]), ax.int32)
+                _select_positions_batched(
+                    iq1, iw1, mb0, int(cap_per_seq), index, index_scale, ln1, bk_in, pk1, mode,
+                    global_max_len=global_max_len_v2,
+                )
+                ax.dsl.select_scatter(pk1, g1, dim=0, r=selected)
+                pz = ax.dsl.mul(pk1[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
+                return (ax.dsl.add(dummy, pz, output_dtype=ax.int32),)
+            (idx_done,) = ax.dsl.range(scalar(0, ax.int32), scalar(0, ax.int32), scalar(loc_rows, ax.int32), one_i, reidx_lane_body, idx_carry)
+            last_g = ax.dsl.add(scalar(end - 1, ax.int32).reshape(1), idx_done, output_dtype=ax.int32)
+            last_p = ax.dsl.index_select(selected, last_g, dim=0)
+            ax.dsl.store(last_p, r=selected[end - 1 : end])
+            publish(selected)
+            rb_z = ax.dsl.mul(last_p[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
+            own_g = ax.dsl.add(ax.dsl.from_numpy(np.arange(start, end, dtype=np.int32)), rb_z, output_dtype=ax.int32)
+            picks = ax.dsl.index_select(selected, own_g, dim=0)
+        elif mode == "publish" and int(cap_per_seq) > 8192 and loc_rows > 32 and blocks is not None:
             # Compact 1-body range loop for T=256 256K publish_L20: avoids 8x unrolled rank_blocks
             # OCM/DDR-swap pressure while scattering pk4/bk4 directly to DDR (zero OCM loop-carry wipe)
             # and fencing selected/blocks via outer-body anchors + publish before reading picks back.
@@ -472,7 +504,8 @@ def attention_prefill_v2_opt(
                 pk4 = ax.dsl.create_tensor((4, selected.shape[-1]), ax.int32)
                 bk4 = ax.dsl.create_tensor((4, blocks.shape[-1]), ax.int32)
                 _batched_select_positions_single_tile(
-                    iq4, iw4, mb0, int(cap_per_seq), index, index_scale, ln4, pk4, bk4, mode
+                    iq4, iw4, mb0, int(cap_per_seq), index, index_scale, ln4, pk4, bk4, mode,
+                    global_max_len=global_max_len_v2,
                 )
                 ax.dsl.select_scatter(bk4, g4, dim=0, r=blocks)
                 ax.dsl.select_scatter(pk4, g4, dim=0, r=selected)
@@ -485,7 +518,7 @@ def attention_prefill_v2_opt(
             ax.dsl.store(last_p, r=selected[end - 1 : end])
             ax.dsl.store(last_b, r=blocks[end - 1 : end])
             publish(selected, blocks)
-            rb_z = ax.dsl.mul(last_p[0:1, 0:1].reshape(1), zero_i, output_dtype=ax.int32)
+            rb_z = ax.dsl.mul(last_p[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
             own_g = ax.dsl.add(ax.dsl.from_numpy(np.arange(start, end, dtype=np.int32)), rb_z, output_dtype=ax.int32)
             picks = ax.dsl.index_select(selected, own_g, dim=0)
         else:
@@ -505,6 +538,7 @@ def attention_prefill_v2_opt(
                     picks[sl_b],
                     blk_out,
                     mode,
+                    global_max_len=global_max_len_v2,
                 )
             ax.dsl.store(picks, r=selected[owner])
 

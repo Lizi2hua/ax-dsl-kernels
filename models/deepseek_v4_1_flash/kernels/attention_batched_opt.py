@@ -18,11 +18,12 @@ Zero `ax.dsl.nonzero` usage; zero edits to `npu-codebase`.
 
 from __future__ import annotations
 
+import os
 import numpy as np
 import axnn.dsl as ax
 from ax_kernels.utils import rmsnorm, token_slice
 
-from ax_kernels.deepseek_v4_1_flash_c4.attention import (
+from .linear_opt import (
     distributed_projection,
     project_context,
 )
@@ -54,7 +55,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.common import (
     scalar,
     value,
 )
-from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+from .linear_opt import linear
 
 from .attention_opt import (
     _distributed_projection_pipelined,
@@ -101,6 +102,7 @@ def _select_positions_batched(
     blocks,
     selected,
     mode: str,
+    global_max_len=None,
 ):
     """Per-query sparse indexer strictly isolated to [base_offset .. base_offset + cap_per_seq)."""
     k = selected.shape[-1]
@@ -134,13 +136,17 @@ def _select_positions_batched(
 
     # Exact dynamic multi-tile indexer for cap > 8192 (16K..256K; scans only active tiles!)
     one, zero = scalar(1, ax.int32), scalar(0, ax.int32)
+    tile_len_ref = global_max_len if global_max_len is not None else length
     if mode == "reindex" and blocks is not None:
         max_blks = scalar((capacity + 7) // 8, ax.int32)
         blocks_to_scan = ax.dsl.minimum(max_blks, index_quotient(length + scalar(7, ax.int32), 8))
         count = blocks_to_scan * scalar(8, ax.int32)
+        ref_blks = ax.dsl.minimum(max_blks, index_quotient(tile_len_ref + scalar(7, ax.int32), 8))
+        ref_count = ref_blks * scalar(8, ax.int32)
     else:
         count = length
-    tiles = ax.dsl.maximum(one, index_quotient(count + scalar(tile - 1, ax.int32), tile))
+        ref_count = tile_len_ref
+    tiles = ax.dsl.maximum(one, index_quotient(ref_count + scalar(tile - 1, ax.int32), tile))
     positions = ax.dsl.from_numpy(np.arange(tile, dtype=np.int32))
     inputs = (q, weights, base_offset, index, ks, length, positions)
     if mode == "reindex":
@@ -547,22 +553,117 @@ def attention_batched_opt(
             **hidden_projection_tiles(layer_input.shape[-1]),
         ) * scalar((iq.shape[-1] * ih) ** -0.5)
         mb_loc = value(main_base[owner])
-        picks = ax.dsl.create_tensor((loc_n, selected.shape[-1]), ax.int32)
-        for lane in range(loc_n):
-            block_row = blocks[start + lane : start + lane + 1] if (mode in ("reindex", "publish") and blocks is not None) else None
-            _select_positions_batched(
-                iq[lane : lane + 1].reshape(*iq.shape[1:]),
-                iw[lane : lane + 1],
-                mb_loc[lane : lane + 1],
-                int(cap_per_seq),
-                index,
-                index_scale,
-                lengths[lane : lane + 1],
-                block_row,
-                picks[lane : lane + 1],
-                mode,
+        k_sel_chk = selected.shape[-1]
+        bk_sel_chk = blocks.shape[-1] if (mode == "publish" and blocks is not None) else 0
+        rank_blk_chk = bool(bk_sel_chk and int(cap_per_seq) > 8 * bk_sel_chk)
+        cap_eff_chk = min(int(cap_per_seq), blocks.shape[-1] * 8) if (mode == "reindex" and blocks is not None) else int(cap_per_seq)
+        tile_eff_chk = BYTE_INDEX_TILE if index.dtype == ax.uint8 else INDEX_TILE
+        tile_eff_chk = min(tile_eff_chk, 1 << max(3, (cap_eff_chk - 1).bit_length()))
+        uses_range_chk = not (mode != "reindex" and int(cap_per_seq) <= k_sel_chk and not rank_blk_chk) and not (
+            mode in ("full", "publish", "reindex") and cap_eff_chk <= tile_eff_chk and not rank_blk_chk
+        )
+        # 4-core lockstep max length across all rows so dynamic tile loop never diverges across cores.
+        all_causal = index_quotient(value(positions) + scalar(1, ax.int32), ratio)
+        all_lens = all_causal if valid_lengths is None else ax.dsl.minimum(value(valid_lengths), all_causal)
+        global_max_len = ax.dsl.max(all_lens, dim=0, keepdim=True)
+        use_compact_loop = (
+            os.environ.get("AX_ATTN_COMPACT_LONGCTX", "1") != "0"
+            and loc_n >= 8
+            and uses_range_chk
+            and (rows % 4 == 0)
+        )
+        if use_compact_loop:
+            # Compact 1-body range loop for T=64 ctx>=16K: avoids 16x unrolled dynamic-range bloat (5.5 MB -> <0.9 MB)
+            # and guarantees identical 4-core lockstep EUChunk structure across CORE0..CORE3.
+            one_i = scalar(1, ax.int32)
+            zero_i = scalar(0, ax.int32)
+            idx_carry = ax.dsl.full((1,), ax.int32, fill_value=0)
+            is_pub = mode == "publish" and blocks is not None
+            is_reidx = mode == "reindex" and blocks is not None
+
+            def lane_body(li, dummy):
+                li_1 = li.reshape(1)
+                g1 = ax.dsl.add(li_1, scalar(start, ax.int32), output_dtype=ax.int32)
+                iq1 = ax.dsl.index_select(iq, li_1, dim=0).reshape(*iq.shape[1:])
+                iw1 = ax.dsl.index_select(iw, li_1, dim=0)
+                mb1 = ax.dsl.index_select(mb_loc, li_1, dim=0)
+                ln1 = ax.dsl.index_select(lengths, li_1, dim=0)
+                pk1 = ax.dsl.create_tensor((1, selected.shape[-1]), ax.int32)
+                if is_pub:
+                    bk1 = ax.dsl.create_tensor((1, blocks.shape[-1]), ax.int32)
+                    _select_positions_batched(
+                        iq1, iw1, mb1, int(cap_per_seq), index, index_scale, ln1, bk1, pk1, mode,
+                        global_max_len=global_max_len,
+                    )
+                    ax.dsl.select_scatter(bk1, g1, dim=0, r=blocks)
+                elif is_reidx:
+                    bk_in = ax.dsl.index_select(blocks, g1, dim=0)
+                    _select_positions_batched(
+                        iq1, iw1, mb1, int(cap_per_seq), index, index_scale, ln1, bk_in, pk1, mode,
+                        global_max_len=global_max_len,
+                    )
+                else:
+                    _select_positions_batched(
+                        iq1, iw1, mb1, int(cap_per_seq), index, index_scale, ln1, None, pk1, mode,
+                        global_max_len=global_max_len,
+                    )
+                ax.dsl.select_scatter(pk1, g1, dim=0, r=selected)
+                pz = ax.dsl.mul(pk1[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
+                return (ax.dsl.add(dummy, pz, output_dtype=ax.int32),)
+
+            (idx_done,) = ax.dsl.range(scalar(0, ax.int32), scalar(0, ax.int32), scalar(loc_n, ax.int32), one_i, lane_body, idx_carry)
+            last_g = ax.dsl.add(scalar(end - 1, ax.int32).reshape(1), idx_done, output_dtype=ax.int32)
+            last_p = ax.dsl.index_select(selected, last_g, dim=0)
+            ax.dsl.store(last_p, r=selected[end - 1 : end])
+            if is_pub:
+                last_b = ax.dsl.index_select(blocks, last_g, dim=0)
+                ax.dsl.store(last_b, r=blocks[end - 1 : end])
+                publish(selected, blocks)
+            else:
+                publish(selected)
+            rb_z = ax.dsl.mul(last_p[0:1, 0:1].reshape(1), scalar(0, ax.int32), output_dtype=ax.int32)
+            own_g = ax.dsl.add(ax.dsl.from_numpy(np.arange(start, end, dtype=np.int32)), rb_z, output_dtype=ax.int32)
+            picks = ax.dsl.index_select(selected, own_g, dim=0)
+        else:
+            picks = ax.dsl.create_tensor((loc_n, selected.shape[-1]), ax.int32)
+            for lane in range(loc_n):
+                block_row = blocks[start + lane : start + lane + 1] if (mode in ("reindex", "publish") and blocks is not None) else None
+                _select_positions_batched(
+                    iq[lane : lane + 1].reshape(*iq.shape[1:]),
+                    iw[lane : lane + 1],
+                    mb_loc[lane : lane + 1],
+                    int(cap_per_seq),
+                    index,
+                    index_scale,
+                    lengths[lane : lane + 1],
+                    block_row,
+                    picks[lane : lane + 1],
+                    mode,
+                    global_max_len=global_max_len if uses_range_chk else None,
+                )
+            ax.dsl.store(picks, r=selected[owner])
+
+    if computes_index:
+        max_loc_n = (rows + 3) // 4
+        my_loc_n = max(0, end - start)
+        if my_loc_n < max_loc_n:
+            k_sel = selected.shape[-1]
+            bk_sel = blocks.shape[-1] if (mode == "publish" and blocks is not None) else 0
+            rank_blk = bool(bk_sel and int(cap_per_seq) > 8 * bk_sel)
+            cap_eff = int(cap_per_seq)
+            if mode == "reindex" and blocks is not None:
+                cap_eff = min(cap_eff, blocks.shape[-1] * 8)
+            tile_eff = BYTE_INDEX_TILE if index.dtype == ax.uint8 else INDEX_TILE
+            tile_eff = min(tile_eff, 1 << max(3, (cap_eff - 1).bit_length()))
+            uses_range = not (mode != "reindex" and int(cap_per_seq) <= k_sel and not rank_blk) and not (
+                mode in ("full", "publish", "reindex") and cap_eff <= tile_eff and not rank_blk
             )
-        ax.dsl.store(picks, r=selected[owner])
+            if uses_range:
+                zero_i = scalar(0, ax.int32)
+                one_i = scalar(1, ax.int32)
+                for _ in range(max_loc_n - my_loc_n):
+                    dummy_s = ax.dsl.full((1,), ax.int32, fill_value=0)
+                    ax.dsl.range(scalar(0, ax.int32), zero_i, zero_i, one_i, lambda _it, s: (s + scalar(0, ax.int32),), dummy_s)
 
     raw_query = ax.dsl.create_tensor((rows, wqb.shape[-2]), ax.bf16, ax.MemoryType.SHARED_OCM)
     _proj(normalized_q, wqb, sqb, raw_query, "q")
