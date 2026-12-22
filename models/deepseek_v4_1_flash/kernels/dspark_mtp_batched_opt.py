@@ -13,7 +13,7 @@ import numpy as np
 import axnn.dsl as ax
 
 from ax_kernels.utils import rmsnorm, token_slice
-from ax_kernels.deepseek_v4_1_flash_c4.attention import distributed_projection, project_context
+from .linear_opt import distributed_projection, linear, project_context
 from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import rotate
 from ax_kernels.deepseek_v4_1_flash_c4.common import begin_branch, publish, scalar, value
 from .attention_opt import _sparse_context_fp32
@@ -479,6 +479,7 @@ def dspark_mtp_moe_batched_m5(
     """Exact 5-row-per-request batched DSpark MTP MoE (C=4 T=20, C=8 T=40)."""
     from models.deepseek_v4_1_flash.kernels.moe_opt import (
         _route_and_init_accumulator_verify_opt,
+        _routed_cross_expert_tp4,
         _verify_mhc_input_bf16,
         routed_batched_verify,
     )

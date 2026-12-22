@@ -54,7 +54,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.common import (
     value,
     write_rows,
 )
-from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+from .linear_opt import linear, prefill_output_projection, scale2_of, scale_group_of
 from ax_kernels.deepseek_v4_1_flash_c4.workload import ATTENTION_CHUNK, PREFILL_CHUNKS, PREFILL_ROWS
 from .collectives_c4 import dual_ring_all_gather_bf16
 from .mhc_opt import mhc_ksplit_begin
@@ -337,8 +337,9 @@ def _distributed_projection_pipelined(
             for left in range(0, cols, slab):
                 right = min(left + slab, cols)
                 for k in range(blocks):
+                    grp = scale_group_of(sc)
                     wk = w[k : k + 1, left:right].reshape(right - left, width)
-                    sk = sc[k : k + 1, left:right].reshape(right - left, width // 32)
+                    sk = sc[k : k + 1, left:right].reshape(right - left, width // grp)
                     if wk.memory_type == ax.MemoryType.DDR:
                         wk = ax.dsl.load(wk)
                     if sk.memory_type == ax.MemoryType.DDR:
@@ -356,15 +357,11 @@ def _distributed_projection_pipelined(
                 if dest.dtype == ax.fp32 and dest.memory_type != ax.MemoryType.DDR
                 else ax.dsl.create_tensor(dest.shape, ax.fp32)
             )
-        ax.dsl.matmul(
-            x[:, k * width : (k + 1) * width],
-            wk,
-            transposed=True,
-            w_scale=sk,
-            output_dtype=ax.fp32,
-            output_add_assign=k > 0,
-            r=acc,
-        )
+        s2 = scale2_of(sk)
+        mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=acc)
+        if s2 is not None:
+            mm_kw["w_scale2"] = s2
+        ax.dsl.matmul(x[:, k * width : (k + 1) * width], wk, **mm_kw)
         if k == blocks - 1:
             if dest.memory_type == ax.MemoryType.DDR:
                 ax.dsl.store(acc if dest.dtype == ax.fp32 else ax.dsl.cast(acc, dtype=dest.dtype), r=dest)
@@ -398,7 +395,6 @@ def _project_context_pipelined(
         )
     publish(latent)
     if large_prefill and latent.shape[1] % (4 * 32) == 0:
-        from ax_kernels.deepseek_v4_1_flash_c4.attention import prefill_output_projection
         prefill_output_projection(latent, wob, sob, output, chunk_index)
     else:
         _distributed_projection_pipelined(latent, wob, sob, output, "wo_b", chunk_index=chunk_index, slab=slab)

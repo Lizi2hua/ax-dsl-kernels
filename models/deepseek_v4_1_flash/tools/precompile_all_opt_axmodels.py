@@ -64,6 +64,13 @@ def _make_mxfp8(shape, dev: str, scale_byte: int = 120):
     return w, s
 
 
+def _make_nvfp4(shape, dev: str, fill_byte: int = 0x22, scale_byte: int = 0x38):
+    w = torch.full(shape, fill_byte, dtype=torch.uint8, device=dev).view(torch.float4_e2m1fn_x2)
+    s_shape = (*shape[:-1], (shape[-1] * 2) // 16)
+    s = torch.full(s_shape, scale_byte, dtype=torch.uint8, device=dev).view(torch.float8_e4m3fn)
+    return w, s
+
+
 def _make_attn_weights(layer: int, dev: str, *, prefill_2d: bool = False, precision: str = "mxfp4") -> dict:
     from ax_kernels.deepseek_v4_1_flash_c4.workload import describe_layer
 
@@ -74,6 +81,35 @@ def _make_attn_weights(layer: int, dev: str, *, prefill_2d: bool = False, precis
     w["norm"] = torch.ones(5120, dtype=torch.bfloat16, device=dev)
     w["nq"] = torch.ones(1280, dtype=torch.bfloat16, device=dev)
     w["nkv"] = torch.ones(512, dtype=torch.bfloat16, device=dev)
+
+    if precision == "nvfp4":
+        w["hc"] = torch.zeros((24, 20480), dtype=torch.bfloat16, device=dev)
+        w["hc_scale"] = None
+        w["sink"] = torch.zeros(64, dtype=torch.float32, device=dev)
+        w["wqa"], w["sqa"] = _make_nvfp4((1280, 2560), dev)
+        w["wkv"], w["skv"] = _make_nvfp4((512, 2560), dev)
+        w["woa"], w["soa"] = _make_nvfp4((8192, 2048), dev)
+        if desc.mode == "swa" or prefill_2d:
+            w["wqb"], w["sqb"] = _make_nvfp4((32768, 640), dev)
+            w["wob"], w["sob"] = _make_nvfp4((5120, 4096), dev)
+        else:
+            w["wqb"], w["sqb"] = _make_nvfp4((2, 32768, 320), dev)
+            w["wob"], w["sob"] = _make_nvfp4((8, 5120, 512), dev)
+        if desc.mode in ("full", "publish"):
+            w["wc"], w["sc"] = _make_nvfp4((512, 2560), dev)
+            w["nc"] = torch.ones(512, dtype=torch.bfloat16, device=dev)
+            w["wk"], w["sk"] = _make_nvfp4((128, 256), dev)
+            w["nk"] = torch.ones(128, dtype=torch.bfloat16, device=dev)
+            w["wh"], w["sh"] = _make_nvfp4((32, 2560), dev)
+            if desc.mode == "full":
+                w["wg"], w["sg"] = _make_nvfp4((512, 2560), dev)
+                w["wi"], w["si"] = _make_nvfp4((4096, 640) if prefill_2d else (2, 4096, 320), dev)
+            else:
+                w["wi"], w["si"] = _make_nvfp4((4096, 640), dev)
+        elif desc.mode == "reindex":
+            w["wi"], w["si"] = _make_nvfp4((4096, 640) if prefill_2d else (2, 4096, 320), dev)
+            w["wh"], w["sh"] = _make_nvfp4((32, 2560), dev)
+        return w
 
     if precision in ("native", "hybrid4"):
         w["hc"] = torch.zeros((24, 20480), dtype=torch.bfloat16, device=dev)
@@ -139,17 +175,28 @@ def _make_attn_weights(layer: int, dev: str, *, prefill_2d: bool = False, precis
     return w
 
 
-def _make_moe_weights(dev: str, *, n_hot: int = 0, rows: int = 4, precision: str = "mxfp4"):
+def _make_moe_weights(dev: str, *, n_hot: int = 0, rows: int = 4, precision: str = "mxfp4", moe_tp: int = 1):
     from models.deepseek_v4_1_flash.kernels.moe_opt import build_s2_expert_remap_lut
 
-    n_local = 96 + n_hot
+    assert moe_tp in (1, 2, 4), f"unsupported moe_tp={moe_tp}"
+    n_local = (96 * moe_tp) + n_hot
+    gu_out = 4608 // moe_tp
+    dn_blocks = 4 // moe_tp
     w = {
         "base": torch.zeros(24, dtype=torch.float32, device=dev),
         "gain": (torch.ones(3, dtype=torch.float32) * 0.1).to(dev),
         "norm": torch.ones(5120, dtype=torch.bfloat16, device=dev),
         "bias": torch.zeros(384, dtype=torch.float32, device=dev),
     }
-    if precision in ("native", "hybrid4"):
+    if precision == "nvfp4":
+        w["hc"] = torch.zeros((24, 20480), dtype=torch.bfloat16, device=dev)
+        w["hc_scale"] = None
+        w["router_bf16"] = torch.zeros((384, 5120), dtype=torch.bfloat16, device=dev)
+        w["router_shared_gate_up"], w["router_shared_scale"] = _make_nvfp4((4, 5, 288, 512), dev)
+        w["shared_down"], w["shared_down_scale"] = _make_nvfp4((5120, 288), dev)
+        w["expert_gate_up"], w["expert_gate_up_scale"] = _make_nvfp4((n_local, 5, gu_out, 512), dev)
+        w["expert_down"], w["expert_down_scale"] = _make_nvfp4((n_local, dn_blocks, 5120, 288), dev)
+    elif precision in ("native", "hybrid4"):
         w["hc"] = torch.zeros((24, 20480), dtype=torch.bfloat16, device=dev)
         w["hc_scale"] = None
         w["router_bf16"] = torch.zeros((384, 5120), dtype=torch.bfloat16, device=dev)
@@ -159,12 +206,14 @@ def _make_moe_weights(dev: str, *, n_hot: int = 0, rows: int = 4, precision: str
         else:
             w["router_shared_gate_up"], w["router_shared_scale"] = _make_mxfp8((4, 5, 288, 1024), dev)
             w["shared_down"], w["shared_down_scale"] = _make_mxfp8((5120, 576), dev)
+        w["expert_gate_up"], w["expert_gate_up_scale"] = _make_mxfp4((n_local, 5, gu_out, 512), dev)
+        w["expert_down"], w["expert_down_scale"] = _make_mxfp4((n_local, dn_blocks, 5120, 288), dev)
     else:
         w["hc"], w["hc_scale"] = _make_mxfp4((24, 10240), dev)
         w["router_shared_gate_up"], w["router_shared_scale"] = _make_mxfp4((4, 5, 384, 512), dev)
         w["shared_down"], w["shared_down_scale"] = _make_mxfp4((5120, 288), dev)
-    w["expert_gate_up"], w["expert_gate_up_scale"] = _make_mxfp4((n_local, 5, 4608, 512), dev)
-    w["expert_down"], w["expert_down_scale"] = _make_mxfp4((n_local, 4, 5120, 288), dev)
+        w["expert_gate_up"], w["expert_gate_up_scale"] = _make_mxfp4((n_local, 5, gu_out, 512), dev)
+        w["expert_down"], w["expert_down_scale"] = _make_mxfp4((n_local, dn_blocks, 5120, 288), dev)
     hot_ids = list(range(n_hot))
     lut = (
         torch.from_numpy(

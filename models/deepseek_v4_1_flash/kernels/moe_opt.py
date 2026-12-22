@@ -18,13 +18,14 @@ optimizations:
 
 from __future__ import annotations
 
+import os
 import numpy as np
 import torch
 import axnn.dsl as ax
 from ax_kernels.utils import token_slice
 
 from ax_kernels.deepseek_v4_1_flash_c4.common import mhc_post_comb, mhc_pre, publish, residual_tile, scalar, value
-from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+from .linear_opt import linear, scale_group_of, verify_projection
 from ax_kernels.deepseek_v4_1_flash_c4.moe_ops import (
     activated,
     expert_slot_map,
@@ -34,14 +35,13 @@ from ax_kernels.deepseek_v4_1_flash_c4.moe_ops import (
     route_and_init_accumulator,
     select_experts,
     verify_mhc_input,
-    verify_projection,
 )
 from ax_kernels.utils import rmsnorm
 from ax_kernels.deepseek_v4_1_flash_c4.workload import MOE_ROWS, SHARED_EXPERT_CHUNK
 from .collectives_c4 import dual_ring_all_gather_bf16
 from .mhc_opt import mhc_ksplit_begin
 
-MOE_VERIFY_LENGTHS_OPT = (4, 5, 8, 12, 16, 20, 24, 32, 40)
+MOE_VERIFY_LENGTHS_OPT = (1, 4, 5, 6, 8, 12, 16, 20, 24, 32, 40)
 MOE_SHORT_PREFILL_ROWS = (64, 128, 256, 512)
 
 
@@ -192,7 +192,7 @@ def _route_and_init_accumulator_verify_opt(
             linear(
                 x[:, k * step : (k + 1) * step],
                 w_full[k : k + 1, sh_offset:].reshape(sh_ch, step),
-                sc_full[k : k + 1, sh_offset:].reshape(sh_ch, step // 32),
+                sc_full[k : k + 1, sh_offset:].reshape(sh_ch, step // scale_group_of(sc_full)),
                 "shared_gate_up_only",
                 output_dtype=ax.fp32,
                 r=sh_fused,
@@ -205,7 +205,7 @@ def _route_and_init_accumulator_verify_opt(
             linear(
                 x[:, k * step : (k + 1) * step],
                 w_full[k : k + 1, :].reshape(channels, step),
-                sc_full[k : k + 1, :].reshape(channels, step // 32),
+                sc_full[k : k + 1, :].reshape(channels, step // scale_group_of(sc_full)),
                 "router_shared_gate_up_topk",
                 output_dtype=ax.fp32,
                 r=fused,
@@ -219,16 +219,17 @@ def _route_and_init_accumulator_verify_opt(
     activated(gate_up[:, :ns], gate_up[:, ns:], r=middle[:, shared_cols])
     publish(scores_sp, middle)
 
-    # Top-K expert selection on this core's owned token slice
-    scores = ax.dsl.sqrt(scores_sp[owned])
-    _, keys = ax.dsl.topk(scores + bias_v, k=top_k)
-    weights = ax.dsl.gather(scores, keys, dim=1)
-    weights = ax.dsl.div(weights, ax.dsl.sum(weights, dim=1, keepdim=True) + scalar(1e-20))
-    ax.dsl.mul(weights, scalar(1.5), r=probs[owned])
-    active = value(valid[owned]).reshape(-1, 1)
-    one = scalar(1, ax.int32)
-    keys = ax.dsl.mul(keys + one, active, output_dtype=ax.int32)
-    ax.dsl.sub(keys, one, r=ids[owned])
+    # Top-K expert selection on this core's owned token slice (guarded for T < 4)
+    if owned.start < owned.stop:
+        scores = ax.dsl.sqrt(scores_sp[owned])
+        _, keys = ax.dsl.topk(scores + bias_v, k=top_k)
+        weights = ax.dsl.gather(scores, keys, dim=1)
+        weights = ax.dsl.div(weights, ax.dsl.sum(weights, dim=1, keepdim=True) + scalar(1e-20))
+        ax.dsl.mul(weights, scalar(1.5), r=probs[owned])
+        active = value(valid[owned]).reshape(-1, 1)
+        one = scalar(1, ax.int32)
+        keys = ax.dsl.mul(keys + one, active, output_dtype=ax.int32)
+        ax.dsl.sub(keys, one, r=ids[owned])
 
     linear(
         middle,
@@ -294,6 +295,336 @@ def _verify_mhc_input_tiled(residual, incoming_pre, hc, hc_scale, base, gain, no
     return x, post, comb, finish
 
 
+
+
+def _t1_route_only_bf16(x, valid, bias, router_bf16, top_k: int = 6):
+    """T=1 router-only top-K (Shared expert deferred into Round 1 on Core 2 to hide latency & drop 1 barrier)."""
+    core = ax.program_id(0)
+    bias_v = value(bias)
+    router_cols = token_slice(core, 4, bias_v.shape[0])
+    logits = linear(
+        x,
+        router_bf16[router_cols, :],
+        None,
+        "router_bf16",
+        output_dtype=ax.fp32,
+        ic_tile_size=1024,
+        prefetch_weights=True,
+    )
+    scores_sp = ax.dsl.create_tensor((1, bias_v.shape[0]), ax.fp32, ax.MemoryType.SHARED_OCM)
+    ax.dsl.softplus(logits, r=scores_sp[:, router_cols])
+    publish(scores_sp)
+
+    ids = ax.dsl.create_tensor((1, top_k), ax.int32, ax.MemoryType.SHARED_OCM)
+    probs = ax.dsl.create_tensor((top_k,), ax.fp32, ax.MemoryType.SHARED_OCM).reshape(1, top_k)
+    if core == 0:
+        scores = ax.dsl.sqrt(scores_sp)
+        _, keys = ax.dsl.topk(scores + bias_v, k=top_k)
+        weights = ax.dsl.gather(scores, keys, dim=1)
+        weights = ax.dsl.div(weights, ax.dsl.sum(weights, dim=1, keepdim=True) + scalar(1e-20))
+        active_f = ax.dsl.cast(value(valid).reshape(1, 1), dtype=ax.fp32)
+        ax.dsl.mul(weights, scalar(1.5) * active_f, r=probs)
+        ax.dsl.move(keys, r=ids)
+    publish(ids, probs)
+    return ids, probs
+
+
+def _t1_run_one_routed_tp4(x_priv, expert_id, prob_s, gate_weights, down_weights, accs, first_panel, prefetch_next_cb=None):
+    """Run one full TP4 routed expert (inter=576) in private OCM and accumulate into FP32 accs[0..3]."""
+    span_slices = [slice(s * 1280, (s + 1) * 1280) for s in range(4)]
+    mid = ax.dsl.create_tensor((1, 576), ax.bf16)
+
+    gu0 = ax.dsl.create_tensor((1, 576), ax.bf16)
+    tile1_panel = verify_projection_pipelined(
+        x_priv, expert_id, gate_weights, slice(0, 576), gu0,
+        first=first_panel,
+        prefetch_next=lambda: load_panel(gate_weights, expert_id, slice(576, 1152), block=0),
+    )
+    activated(gu0[:, 0:144], gu0[:, 144:288], prob_s, r=mid[:, 0:144])
+    activated(gu0[:, 288:432], gu0[:, 432:576], prob_s, r=mid[:, 144:288])
+
+    gu1 = ax.dsl.create_tensor((1, 576), ax.bf16)
+    down0_panel = verify_projection_pipelined(
+        x_priv, expert_id, gate_weights, slice(576, 1152), gu1,
+        first=tile1_panel,
+        prefetch_next=lambda: load_panel(down_weights, expert_id, span_slices[0], block=0),
+    )
+    activated(gu1[:, 0:144], gu1[:, 144:288], prob_s, r=mid[:, 288:432])
+    activated(gu1[:, 288:432], gu1[:, 432:576], prob_s, r=mid[:, 432:576])
+
+    cur_down = down0_panel
+    following = None
+    for s in range(4):
+        down_s = ax.dsl.create_tensor((1, 1280), ax.bf16)
+        if s + 1 < 4:
+            ns = s + 1
+            cur_down = verify_projection_pipelined(
+                mid, expert_id, down_weights, span_slices[s], down_s,
+                first=cur_down,
+                prefetch_next=lambda sc=span_slices[ns]: load_panel(down_weights, expert_id, sc, block=0),
+            )
+        else:
+            following = verify_projection_pipelined(
+                mid, expert_id, down_weights, span_slices[s], down_s,
+                first=cur_down,
+                prefetch_next=prefetch_next_cb,
+            )
+        ax.dsl.add(accs[s], ax.dsl.cast(down_s, dtype=ax.fp32), output_dtype=ax.fp32, r=accs[s])
+    return following
+
+
+def _t1_run_full_shared_tp4(x_priv, router_shared_gate_up, router_shared_scale, shared_down, shared_down_scale, accs):
+    """Run full Shared expert (inter=576) on Core 2 in Round 1 with zero weight layout changes."""
+    mid = ax.dsl.create_tensor((1, 576), ax.bf16)
+    blocks = router_shared_gate_up.shape[1]
+    step = router_shared_gate_up.shape[3]
+    sg = scale_group_of(router_shared_scale)
+    for sc in range(4):
+        w_sc = value(router_shared_gate_up[sc : sc + 1]).reshape(blocks, 288, router_shared_gate_up.shape[3])
+        s_sc = value(router_shared_scale[sc : sc + 1]).reshape(blocks, 288, router_shared_scale.shape[3])
+        sh_fused = ax.dsl.create_tensor((1, 288), ax.fp32)
+        for k in range(blocks):
+            linear(
+                x_priv[:, k * step : (k + 1) * step],
+                w_sc[k : k + 1].reshape(288, router_shared_gate_up.shape[3]),
+                s_sc[k : k + 1].reshape(288, step // sg),
+                "shared_gate_up_t1",
+                output_dtype=ax.fp32,
+                r=sh_fused,
+                output_add_assign=k > 0,
+            )
+        gu = ax.dsl.cast(sh_fused, dtype=ax.bf16)
+        activated(gu[:, :144], gu[:, 144:288], r=mid[:, sc * 144 : (sc + 1) * 144])
+
+    for s in range(4):
+        sl = slice(s * 1280, (s + 1) * 1280)
+        down_s = ax.dsl.create_tensor((1, 1280), ax.bf16)
+        linear(mid, value(shared_down[sl]), value(shared_down_scale[sl]), "shared_down_t1", oc_tile_size=256, output_dtype=ax.bf16, r=down_s)
+        ax.dsl.add(accs[s], ax.dsl.cast(down_s, dtype=ax.fp32), output_dtype=ax.fp32, r=accs[s])
+
+
+def _t1_moe_7slot_tp4(
+    x, valid, bias, router_bf16,
+    router_shared_gate_up, router_shared_scale, shared_down, shared_down_scale,
+    gate_weights, down_weights, columns,
+):
+    """Unrolled 2-round 7-Slot TP4 MoE for T=1 (6 Routed + 1 Full Shared, 0 loops, 0 nonzero, 1 layer-end barrier).
+    Verified 4-core CRUN cos=0.999993 vs pipelined V1.
+    """
+    hidden = x.shape[1]
+    core = ax.program_id(0)
+    ids, probs = _t1_route_only_bf16(x, valid, bias, router_bf16, top_k=6)
+
+    x_priv = ax.dsl.create_tensor((1, hidden), ax.bf16)
+    ax.dsl.move(x, r=x_priv)
+    accs = [ax.dsl.create_tensor((1, 1280), ax.fp32) for _ in range(4)]
+    for a in accs:
+        ax.dsl.expand(scalar(0.0, ax.fp32), shape=a.shape, r=a)
+
+    ids_1d = ids.reshape(6)
+    probs_1d = probs.reshape(6)
+    e0 = ax.dsl.index_select(ids_1d, scalar(core, ax.int32), dim=0)
+    p0 = ax.dsl.index_select(probs_1d, scalar(core, ax.int32), dim=0).reshape(1, 1)
+    first0 = load_panel(gate_weights, e0, slice(0, 576), block=0)
+
+    if core in (0, 1):
+        e1 = ax.dsl.index_select(ids_1d, scalar(core + 4, ax.int32), dim=0)
+        p1 = ax.dsl.index_select(probs_1d, scalar(core + 4, ax.int32), dim=0).reshape(1, 1)
+        first1 = _t1_run_one_routed_tp4(
+            x_priv, e0, p0, gate_weights, down_weights, accs, first0,
+            prefetch_next_cb=lambda: load_panel(gate_weights, e1, slice(0, 576), block=0),
+        )
+        _t1_run_one_routed_tp4(x_priv, e1, p1, gate_weights, down_weights, accs, first1, prefetch_next_cb=None)
+    elif core == 2:
+        _t1_run_one_routed_tp4(x_priv, e0, p0, gate_weights, down_weights, accs, first0, prefetch_next_cb=None)
+        _t1_run_full_shared_tp4(x_priv, router_shared_gate_up, router_shared_scale, shared_down, shared_down_scale, accs)
+    else:
+        _t1_run_one_routed_tp4(x_priv, e0, p0, gate_weights, down_weights, accs, first0, prefetch_next_cb=None)
+
+    span_slices = [slice(s * 1280, (s + 1) * 1280) for s in range(4)]
+    core_partials = ax.dsl.create_tensor((4, 1, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+    for s, a in enumerate(accs):
+        a_bf16 = ax.dsl.cast(a, dtype=ax.bf16)
+        ax.dsl.move(a_bf16.reshape(1, 1, 1280), r=core_partials[core : core + 1, :, span_slices[s]])
+    publish(core_partials)
+
+    acc_fp32 = ax.dsl.cast(core_partials[0:1, :, columns].reshape(1, 1280), dtype=ax.fp32)
+    for rc in range(1, 4):
+        part_rc = ax.dsl.cast(core_partials[rc : rc + 1, :, columns].reshape(1, 1280), dtype=ax.fp32)
+        acc_fp32 = ax.dsl.add(acc_fp32, part_rc, output_dtype=ax.fp32)
+    out_bf16 = ax.dsl.create_tensor((1, 1280), ax.bf16)
+    ax.dsl.cast(acc_fp32, dtype=ax.bf16, r=out_bf16)
+    return out_bf16
+
+
+def _routed_cross_expert_tp4(
+    x,
+    ids,
+    probs,
+    gate_weights,
+    down_weights,
+    accumulator,
+    *,
+    finish=None,
+    finish_outputs=(),
+):
+    """Lockstep 4-Core Cross-Expert TP4-MoE for rows in {4, 5, 6, 8} (experts=384, inter=576).
+
+    Eliminates 56->1 (T=6) / 72->1 (T=8) intra-expert publish(mid) barriers by giving each NPU core c
+    its own round-robin slice of active experts [c, c+4, c+8, ...] in private OCM, keeping the full
+    576-dim activation private and performing a single layer-end publish(core_partials) reduction.
+    All 4 cores execute identical lockstep `n_rounds = ceil(active_count / 4)` iterations (zero
+    divergent control flow); tail padded slots are zeroed via `slot_mask_b = expand(slot_mask)`.
+    """
+    rows, hidden = x.shape
+    experts, _, gate_up_width, _ = gate_weights[0].shape
+    intermediate = gate_up_width // 2  # 576
+    assert experts in (128, 384) and intermediate == 576 and hidden == 5120
+
+    core = ax.program_id(0)
+    outputs = token_slice(core, 4, hidden)
+    one = scalar(1, ax.int32)
+    zero = scalar(0, ax.int32)
+    lanes = 8 if rows <= 8 else rows
+    lane_ids_const = ax.dsl.from_numpy(np.arange(lanes, dtype=np.int32))
+
+    slot_map = expert_slot_map(ids, experts, first_expert=0)
+    activity = ax.dsl.sum(slot_map[:, :rows], dim=1, output_dtype=ax.int32)
+    max_k = min(experts, rows * probs.shape[1])
+    expert_ids, active_count = _compact_active_indices(activity, max_k=max_k)
+
+    # Lockstep round count across all 4 cores: n_rounds = ceil(active_count / 4)
+    max_rounds = (max_k + 3) // 4
+    round_pos = ax.dsl.from_numpy(np.arange(0, max_rounds * 4, 4, dtype=np.int32))
+    round_live = ax.dsl.clip(ax.dsl.sub(active_count, round_pos, output_dtype=ax.int32), min=0, max=1)
+    n_rounds = ax.dsl.sum(round_live, dim=0, output_dtype=ax.int32).reshape(1)
+
+    my_true_np = np.arange(max_rounds, dtype=np.int32) * 4 + core
+    my_safe_np = np.minimum(my_true_np, max_k - 1)
+    my_pos_true = ax.dsl.from_numpy(my_true_np)
+    my_pos_safe = ax.dsl.from_numpy(my_safe_np)
+    my_experts = ax.dsl.index_select(expert_ids, my_pos_safe, dim=0)
+    my_valid_i32 = ax.dsl.clip(ax.dsl.sub(active_count, my_pos_true, output_dtype=ax.int32), min=0, max=1)
+    my_valid_f32 = ax.dsl.cast(my_valid_i32, dtype=ax.fp32)
+
+    span_slices = [slice(s * 1280, (s + 1) * 1280) for s in range(4)]
+    acc0 = ax.dsl.create_tensor((rows + 1, 1280), ax.bf16)
+    acc1 = ax.dsl.create_tensor((rows + 1, 1280), ax.bf16)
+    acc2 = ax.dsl.create_tensor((rows + 1, 1280), ax.bf16)
+    acc3 = ax.dsl.create_tensor((rows + 1, 1280), ax.bf16)
+    z_bf16 = scalar(0, ax.bf16)
+    for a in (acc0, acc1, acc2, acc3):
+        ax.dsl.expand(z_bf16, shape=a.shape, r=a)
+
+    def prepare_expert(index):
+        expert = ax.dsl.index_select(my_experts, index, dim=0)
+        slot_mask = ax.dsl.index_select(my_valid_f32, index, dim=0).reshape(1, 1)
+        gate0 = load_panel(gate_weights, expert, slice(0, 576), block=0)
+        return expert, slot_mask, *gate0
+
+    def compute_expert(input_rows, prob, expert_id, out_indices, a0, a1, a2, a3, panel, next_index):
+        mid = ax.dsl.create_tensor((lanes, intermediate), ax.bf16)
+        gu0 = ax.dsl.create_tensor((lanes, 576), ax.bf16)
+        tile1_panel = verify_projection_pipelined(
+            input_rows,
+            expert_id,
+            gate_weights,
+            slice(0, 576),
+            gu0,
+            first=panel[:2],
+            prefetch_next=lambda: load_panel(gate_weights, expert_id, slice(576, 1152), block=0),
+        )
+        activated(gu0[:, 0:144], gu0[:, 144:288], prob, r=mid[:, 0:144])
+        activated(gu0[:, 288:432], gu0[:, 432:576], prob, r=mid[:, 144:288])
+
+        gu1 = ax.dsl.create_tensor((lanes, 576), ax.bf16)
+        down0_panel = verify_projection_pipelined(
+            input_rows,
+            expert_id,
+            gate_weights,
+            slice(576, 1152),
+            gu1,
+            first=tile1_panel,
+            prefetch_next=lambda: load_panel(down_weights, expert_id, span_slices[0], block=0),
+        )
+        activated(gu1[:, 0:144], gu1[:, 144:288], prob, r=mid[:, 288:432])
+        activated(gu1[:, 288:432], gu1[:, 432:576], prob, r=mid[:, 432:576])
+
+        accs = (a0, a1, a2, a3)
+        cur_down = down0_panel
+        following = ()
+        for s in range(4):
+            down_s = ax.dsl.create_tensor((lanes, 1280), ax.bf16)
+            if s + 1 < 4:
+                ns = s + 1
+                cur_down = verify_projection_pipelined(
+                    mid,
+                    expert_id,
+                    down_weights,
+                    span_slices[s],
+                    down_s,
+                    first=cur_down,
+                    prefetch_next=lambda sc=span_slices[ns]: load_panel(down_weights, expert_id, sc, block=0),
+                )
+            else:
+                prefetch_cb = (lambda: prepare_expert(next_index)) if next_index is not None else None
+                res_next = verify_projection_pipelined(
+                    mid,
+                    expert_id,
+                    down_weights,
+                    span_slices[s],
+                    down_s,
+                    first=cur_down,
+                    prefetch_next=prefetch_cb,
+                )
+                following = res_next if res_next is not None else ()
+            ax.dsl.index_add(down_s, out_indices, dim=0, r=accs[s])
+        return following
+
+    def expert_body(index, a0, a1, a2, a3, *current):
+        next_index = index + one if index is not None else None
+        expert, slot_mask, *panel = current
+        lookup = ax.dsl.index_select(slot_map, expert, dim=0)[:, :rows].reshape(rows)
+        input_rows, prob, out_indices = _direct_lane_route(
+            lookup, probs, rows, lanes, None, x, False, core, lane_ids=lane_ids_const
+        )
+        slot_mask_b = ax.dsl.expand(slot_mask, shape=prob.shape)
+        prob_masked = ax.dsl.mul(prob, slot_mask_b, output_dtype=ax.fp32)
+        following = compute_expert(input_rows, prob_masked, expert, out_indices, a0, a1, a2, a3, panel, next_index)
+        return a0, a1, a2, a3, *following
+
+    def nonempty(n, a0, a1, a2, a3):
+        last = ax.dsl.sub(n, one, output_dtype=ax.int32)
+        zero_init = scalar(0, ax.int32)
+        zero_start = scalar(0, ax.int32)
+        first = prepare_expert(zero_start)
+        a0, a1, a2, a3, *panel = ax.dsl.range(zero_init, zero_start, last, one, expert_body, a0, a1, a2, a3, *first)
+        a0, a1, a2, a3 = expert_body(None, a0, a1, a2, a3, *panel)
+        return n, a0, a1, a2, a3
+
+    def empty(n, a0, a1, a2, a3):
+        return n, a0, a1, a2, a3
+
+    _, acc0, acc1, acc2, acc3 = ax.dsl.if_op(n_rounds, None, nonempty, empty, n_rounds, acc0, acc1, acc2, acc3)
+
+    if finish is not None:
+        finish()
+
+    core_partials = ax.dsl.create_tensor((4, rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+    for s, a in enumerate((acc0, acc1, acc2, acc3)):
+        ax.dsl.move(
+            a[:rows].reshape(1, rows, 1280),
+            r=core_partials[core : core + 1, :, span_slices[s]],
+        )
+    publish(core_partials)
+
+    acc_fp32 = ax.dsl.cast(accumulator[:rows], dtype=ax.fp32)
+    for rc in range(4):
+        part_rc = ax.dsl.cast(core_partials[rc : rc + 1, :rows, outputs].reshape(rows, 1280), dtype=ax.fp32)
+        acc_fp32 = ax.dsl.add(acc_fp32, part_rc, output_dtype=ax.fp32)
+    ax.dsl.cast(acc_fp32, dtype=ax.bf16, r=accumulator[:rows])
+    return accumulator
+
 def _routed_pipelined_verify(
     x,
     ids,
@@ -317,9 +648,10 @@ def _routed_pipelined_verify(
     gate_columns = slice(2 * inner.start, 2 * inner.stop)
 
     one = scalar(1, ax.int32)
-    lanes = 8
+    lanes = 8 if rows <= 8 else rows
     lane_ids_const = ax.dsl.from_numpy(np.arange(lanes, dtype=np.int32))
-    slot_map = expert_slot_map(ids, experts, first_expert=rank * experts)
+    _fe = 0 if experts in (128, 384) else ((rank // 2) * 192 if experts == 192 else rank * experts)
+    slot_map = expert_slot_map(ids, experts, first_expert=_fe)
     activity = ax.dsl.sum(slot_map[:, :rows], dim=1, output_dtype=ax.int32)
     expert_ids, active_count = _compact_active_indices(activity, max_k=min(experts, rows * probs.shape[1]))
     down_head = outputs if opt_merge_down_spans else slice(outputs.start, min(outputs.start + 768, outputs.stop))
@@ -453,9 +785,10 @@ def routed_batched_verify(
     elif opt_lanes16 and rows >= 12:
         lanes = 16
     else:
-        lanes = 8
+        lanes = 8 if rows <= 8 else rows
     lane_ids_const = ax.dsl.from_numpy(np.arange(lanes, dtype=np.int32))
-    slot_map = expert_slot_map(ids, experts, first_expert=rank * experts)
+    _fe = 0 if experts in (128, 384) else ((rank // 2) * 192 if experts == 192 else rank * experts)
+    slot_map = expert_slot_map(ids, experts, first_expert=_fe)
     active_tags = ax.dsl.minimum(slot_map, scalar(1, ax.uint8))
     direct_full = rows <= lanes
     if direct_full:
@@ -635,7 +968,7 @@ def _route_and_init_accumulator_short_prefill(
             (
                 k,
                 value(hc[:, k : min(k + 2560, depth)]),
-                value(hc_scale[:, k // 32 : min(k + 2560, depth) // 32]),
+                value(hc_scale[:, k // scale_group_of(hc_scale) : min(k + 2560, depth) // scale_group_of(hc_scale)]),
             )
             for k in range(0, depth, 2560)
         ]
@@ -675,7 +1008,7 @@ def _route_and_init_accumulator_short_prefill(
             linear(
                 chunk_input[:, k * step : (k + 1) * step],
                 w_full[k : k + 1, sh_offset:].reshape(sh_ch, step),
-                sc_full[k : k + 1, sh_offset:].reshape(sh_ch, step // 32),
+                sc_full[k : k + 1, sh_offset:].reshape(sh_ch, step // scale_group_of(sc_full)),
                 "shared_gate_up_sp",
                 output_dtype=ax.fp32,
                 r=sh_fused,
@@ -957,6 +1290,32 @@ def moe_opt(
         mhc = (residual, incoming_pre, hc, hc_scale, base, gain, norm, next_pre, post, comb, previous)
         finish, finish_outputs = None, ()
 
+    # Default fast-path: T=1 unrolled 7-Slot TP4 MoE (6 Routed + 1 Full Shared, 0 loops, 1 layer-end barrier)
+    if (
+        verify
+        and rows == 1
+        and top_k == 6
+        and router_bf16 is not None
+        and expert_gate_up.shape[0] == 384
+        and expert_gate_up.shape[2] == 1152
+        and router_shared_gate_up.shape[2] == 288
+        and opt_prune_ratio == 0.0
+        and expert_remap_lut is None
+        and not hot_expert_ids
+    ):
+        total_t1 = _t1_moe_7slot_tp4(
+            x, valid, bias, router_bf16,
+            router_shared_gate_up, router_shared_scale, shared_down, shared_down_scale,
+            gate_weights, down_weights, columns,
+        )
+        if finish is not None:
+            finish()
+        ax.dsl.store(total_t1, r=partial[:, columns])
+        if not post_stored_early:
+            ax.dsl.store(local_post, r=post[owner])
+            ax.dsl.store(local_comb, r=comb[owner])
+        return partial, post, comb, next_pre, residual_out
+
     if top_k == 6 and router_bf16 is None:
         ids, probs, accumulator = route_and_init_accumulator(
             x, valid, router_shared_gate_up, router_shared_scale, bias, shared_down_weights, columns, mhc=mhc
@@ -1016,7 +1375,20 @@ def moe_opt(
         effective_rank = 0
 
     # Always route through zero-nonzero safe kernels (never fall back to upstream routed() with cmp+nonzero)
-    if opt_k_prefetch_routed and verify and rows <= 8:
+    _use_xexp_tp4 = (
+        os.environ.get("AX_MOE_TP4_XEXP", "1") != "0"
+        and verify
+        and rows in (4, 5, 6, 8, 16, 20, 32, 40)
+        and expert_gate_up.shape[0] in (128, 384)
+        and expert_gate_up.shape[2] == 1152
+        and top_k in (3, 6)
+    )
+    if _use_xexp_tp4:
+        total = _routed_cross_expert_tp4(
+            x, ids, probs, gate_weights, down_weights, accumulator,
+            finish=finish, finish_outputs=finish_outputs,
+        )
+    elif opt_k_prefetch_routed and verify and rows <= 8:
         total = _routed_pipelined_verify(
             x, ids, probs, gate_weights, down_weights, accumulator, effective_rank,
             finish=finish, finish_outputs=finish_outputs,

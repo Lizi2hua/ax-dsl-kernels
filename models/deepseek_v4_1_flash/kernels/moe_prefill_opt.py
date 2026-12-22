@@ -15,14 +15,13 @@ import axnn.dsl as ax
 from ax_kernels.utils import token_slice
 
 from ax_kernels.deepseek_v4_1_flash_c4.common import publish, scalar
-from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+from .linear_opt import linear, verify_projection
 from ax_kernels.deepseek_v4_1_flash_c4.moe_ops import (
     activated,
     expert_slot_map,
     load_panel,
     prefill_panel,
     route_and_init_accumulator,
-    verify_projection,
 )
 
 from .collectives_c4 import dual_ring_all_gather_bf16
@@ -80,7 +79,8 @@ def routed_compacted_prefill(
 
     one = scalar(1, ax.int32)
     lane_ids_const = ax.dsl.from_numpy(np.arange(lanes, dtype=np.int32))
-    slot_map = expert_slot_map(ids, experts, first_expert=rank * experts)
+    _fe = 0 if experts == 384 else ((rank // 2) * 192 if experts == 192 else rank * experts)
+    slot_map = expert_slot_map(ids, experts, first_expert=_fe)
     active_tags = ax.dsl.minimum(slot_map, scalar(1, ax.uint8))
     activity = ax.dsl.sum(active_tags[:, :rows], dim=1, output_dtype=ax.int32)
 
@@ -89,7 +89,7 @@ def routed_compacted_prefill(
     remaining = ax.dsl.sub(activity.reshape(experts, 1), offsets_1d.reshape(1, n_chunks), output_dtype=ax.int32)
     jobs, active_count = _compact_active_indices(
         ax.dsl.maximum(remaining, scalar(0, ax.int32)).reshape(-1),
-        max_k=min(experts * n_chunks, 256 if rows >= 1024 else rows * probs.shape[1]),
+        max_k=min(experts * n_chunks, max(256, experts * 2) if rows >= 1024 else rows * probs.shape[1]),
     )
     id_map = ax.dsl.from_numpy(np.repeat(np.arange(experts, dtype=np.int32), n_chunks))
     offset_map = ax.dsl.from_numpy(np.tile(np.arange(n_chunks, dtype=np.int32) * lanes, experts))

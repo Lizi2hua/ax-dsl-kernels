@@ -22,7 +22,7 @@ import numpy as np
 import axnn.dsl as ax
 from ax_kernels.utils import rmsnorm, token_slice
 
-from ax_kernels.deepseek_v4_1_flash_c4.attention import distributed_projection
+from .linear_opt import distributed_projection, scale2_of, scale_group_of
 from ax_kernels.deepseek_v4_1_flash_c4.attention_ops import (
     ring_slots,
     rotate,
@@ -42,7 +42,7 @@ from ax_kernels.deepseek_v4_1_flash_c4.common import (
     scalar,
     value,
 )
-from ax_kernels.deepseek_v4_1_flash_c4.linear import linear
+from .linear_opt import linear
 
 from .attention_batched_opt import (
     SWA_RING_CAP,
@@ -143,7 +143,7 @@ def _project_wqb_slice(x, wqb, sqb, out_grp, ch_start: int, ch_stop: int, slab: 
         acc = ax.dsl.create_tensor((x.shape[0], right - left), ax.fp32)
         for k in range(blocks):
             wk = wqb[k : k + 1, oc_g].reshape(right - left, width)
-            sk = sqb[k : k + 1, oc_g].reshape(right - left, width // 32)
+            sk = sqb[k : k + 1, oc_g].reshape(right - left, width // scale_group_of(sqb))
             linear(
                 x[:, k * width : (k + 1) * width],
                 wk,
@@ -173,16 +173,13 @@ def _project_woa_from_ddr(tmp_q, woa, soa, latent, core: int):
             for k in range(0, group_in, ic_step):
                 xk = ax.dsl.load(tmp_q[:, q_off + k : q_off + k + ic_step])
                 wk = ax.dsl.load(woa[oc_l:oc_r, k : k + ic_step])
-                sk = ax.dsl.load(soa[oc_l:oc_r, k // 32 : (k + ic_step) // 32])
-                ax.dsl.matmul(
-                    xk,
-                    wk,
-                    transposed=True,
-                    w_scale=sk,
-                    output_dtype=ax.fp32,
-                    output_add_assign=k > 0,
-                    r=acc,
-                )
+                grp = scale_group_of(soa)
+                s2 = scale2_of(soa)
+                sk = ax.dsl.load(soa[oc_l:oc_r, k // grp : (k + ic_step) // grp])
+                mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=acc)
+                if s2 is not None:
+                    mm_kw["w_scale2"] = s2
+                ax.dsl.matmul(xk, wk, **mm_kw)
             ax.dsl.cast(acc, dtype=ax.bf16, r=latent[:, oc_l:oc_r])
 
 
@@ -605,7 +602,7 @@ def attention_prefill_swa256_opt(
 
         # Accumulate this group's 1024-ch slice of 2D wob directly into partial_acc (1.0x WoB reads, 0 4MB latent!)
         k_sl = slice(g * low_rank, (g + 1) * low_rank)
-        sc_sl = slice(k_sl.start // 32, k_sl.stop // 32)
+        sc_sl = slice(k_sl.start // scale_group_of(sob), k_sl.stop // scale_group_of(sob))
         linear(
             latent_g,
             wob[out_cols, k_sl],
