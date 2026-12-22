@@ -1,0 +1,364 @@
+{
+  "version": 1,
+  "model": "cp/step.axmodel",
+  "members": {
+    "norm1": {
+      "file": "cp/params.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        5,
+        1024
+      ],
+      "offset": 0,
+      "bytes": 20480
+    },
+    "norm2": {
+      "file": "cp/params.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        5,
+        1024
+      ],
+      "offset": 20480,
+      "bytes": 20480
+    },
+    "q_norm": {
+      "file": "cp/params.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        5,
+        128
+      ],
+      "offset": 40960,
+      "bytes": 2560
+    },
+    "k_norm": {
+      "file": "cp/params.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        5,
+        128
+      ],
+      "offset": 43520,
+      "bytes": 2560
+    },
+    "final_norm": {
+      "file": "cp/params.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        1,
+        1024
+      ],
+      "offset": 46080,
+      "bytes": 4096
+    },
+    "wq": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        10240,
+        1024
+      ],
+      "offset": 50176,
+      "bytes": 20971520
+    },
+    "wk": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        5120,
+        1024
+      ],
+      "offset": 21021696,
+      "bytes": 10485760
+    },
+    "wv": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        5120,
+        1024
+      ],
+      "offset": 31507456,
+      "bytes": 10485760
+    },
+    "wo": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        20480,
+        512
+      ],
+      "offset": 41993216,
+      "bytes": 20971520
+    },
+    "gate": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        15360,
+        1024
+      ],
+      "offset": 62964736,
+      "bytes": 31457280
+    },
+    "up": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        15360,
+        1024
+      ],
+      "offset": 94422016,
+      "bytes": 31457280
+    },
+    "down": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        20480,
+        768
+      ],
+      "offset": 125879296,
+      "bytes": 31457280
+    },
+    "heads": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        15,
+        2048,
+        1024
+      ],
+      "offset": 157336576,
+      "bytes": 62914560
+    },
+    "embeddings": {
+      "file": "cp/params.bin",
+      "dtype": "BFLOAT16",
+      "shape": [
+        15,
+        2048,
+        1024
+      ],
+      "offset": 220251136,
+      "bytes": 62914560
+    },
+    "cs": {
+      "file": "cp/controls.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        16,
+        2,
+        64
+      ],
+      "offset": 0,
+      "bytes": 8192
+    },
+    "attention": {
+      "file": "cp/controls.bin",
+      "dtype": "FLOAT",
+      "shape": [
+        16,
+        16
+      ],
+      "offset": 8192,
+      "bytes": 1024
+    }
+  },
+  "io": {
+    "inputs": [
+      {
+        "name": "x",
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          1024
+        ],
+        "bytes": 4096
+      },
+      {
+        "name": "past_k",
+        "dtype": "FLOAT",
+        "shape": [
+          600,
+          128
+        ],
+        "bytes": 307200
+      },
+      {
+        "name": "past_v",
+        "dtype": "FLOAT",
+        "shape": [
+          600,
+          128
+        ],
+        "bytes": 307200
+      },
+      {
+        "name": "cs",
+        "dtype": "FLOAT",
+        "shape": [
+          2,
+          64
+        ],
+        "bytes": 512
+      },
+      {
+        "name": "attention",
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          16
+        ],
+        "bytes": 64
+      },
+      {
+        "name": "norm1",
+        "dtype": "FLOAT",
+        "shape": [
+          5,
+          1024
+        ],
+        "bytes": 20480
+      },
+      {
+        "name": "norm2",
+        "dtype": "FLOAT",
+        "shape": [
+          5,
+          1024
+        ],
+        "bytes": 20480
+      },
+      {
+        "name": "q_norm",
+        "dtype": "FLOAT",
+        "shape": [
+          5,
+          128
+        ],
+        "bytes": 2560
+      },
+      {
+        "name": "k_norm",
+        "dtype": "FLOAT",
+        "shape": [
+          5,
+          128
+        ],
+        "bytes": 2560
+      },
+      {
+        "name": "final_norm",
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          1024
+        ],
+        "bytes": 4096
+      },
+      {
+        "name": "wq",
+        "dtype": "BFLOAT16",
+        "shape": [
+          10240,
+          1024
+        ],
+        "bytes": 20971520
+      },
+      {
+        "name": "wk",
+        "dtype": "BFLOAT16",
+        "shape": [
+          5120,
+          1024
+        ],
+        "bytes": 10485760
+      },
+      {
+        "name": "wv",
+        "dtype": "BFLOAT16",
+        "shape": [
+          5120,
+          1024
+        ],
+        "bytes": 10485760
+      },
+      {
+        "name": "wo",
+        "dtype": "BFLOAT16",
+        "shape": [
+          20480,
+          512
+        ],
+        "bytes": 20971520
+      },
+      {
+        "name": "gate",
+        "dtype": "BFLOAT16",
+        "shape": [
+          15360,
+          1024
+        ],
+        "bytes": 31457280
+      },
+      {
+        "name": "up",
+        "dtype": "BFLOAT16",
+        "shape": [
+          15360,
+          1024
+        ],
+        "bytes": 31457280
+      },
+      {
+        "name": "down",
+        "dtype": "BFLOAT16",
+        "shape": [
+          20480,
+          768
+        ],
+        "bytes": 31457280
+      },
+      {
+        "name": "head",
+        "dtype": "BFLOAT16",
+        "shape": [
+          2048,
+          1024
+        ],
+        "bytes": 4194304
+      }
+    ],
+    "outputs": [
+      {
+        "name": "new_k",
+        "dtype": "FLOAT",
+        "shape": [
+          40,
+          128
+        ],
+        "bytes": 20480
+      },
+      {
+        "name": "new_v",
+        "dtype": "FLOAT",
+        "shape": [
+          40,
+          128
+        ],
+        "bytes": 20480
+      },
+      {
+        "name": "logits",
+        "dtype": "FLOAT",
+        "shape": [
+          1,
+          2048
+        ],
+        "bytes": 8192
+      }
+    ]
+  }
+}

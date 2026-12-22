@@ -1,0 +1,576 @@
+{
+  "version": 1,
+  "graphs": {
+    "512": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "pk",
+          "shape": [
+            1022,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 523264
+        },
+        {
+          "name": "pv",
+          "shape": [
+            1022,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 523264
+        },
+        {
+          "name": "cs",
+          "shape": [
+            2,
+            64
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "mask",
+          "shape": [
+            1,
+            512
+          ],
+          "dtype": "FLOAT",
+          "bytes": 2048
+        },
+        {
+          "name": "n1",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "n2",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "qn",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "kn",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "qw",
+          "shape": [
+            2048,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 4194304
+        },
+        {
+          "name": "kw",
+          "shape": [
+            256,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 524288
+        },
+        {
+          "name": "vw",
+          "shape": [
+            256,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 524288
+        },
+        {
+          "name": "ow",
+          "shape": [
+            4096,
+            512
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 4194304
+        },
+        {
+          "name": "router",
+          "shape": [
+            128,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 262144
+        },
+        {
+          "name": "shared_score",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "sg",
+          "shape": [
+            768,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1572864
+        },
+        {
+          "name": "su",
+          "shape": [
+            768,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1572864
+        },
+        {
+          "name": "sd",
+          "shape": [
+            4096,
+            192
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1572864
+        },
+        {
+          "name": "gu",
+          "shape": [
+            128,
+            768,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 201326592
+        },
+        {
+          "name": "down",
+          "shape": [
+            128,
+            4096,
+            96
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 100663296
+        }
+      ],
+      "outputs": [
+        {
+          "name": "result",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "nk",
+          "shape": [
+            2,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1024
+        },
+        {
+          "name": "nv",
+          "shape": [
+            2,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1024
+        },
+        {
+          "name": "indices",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "INT32",
+          "bytes": 24
+        },
+        {
+          "name": "weights",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT",
+          "bytes": 24
+        },
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "coefficient",
+          "shape": [
+            1,
+            1
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4
+        }
+      ]
+    },
+    "2048": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "pk",
+          "shape": [
+            4094,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 2096128
+        },
+        {
+          "name": "pv",
+          "shape": [
+            4094,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 2096128
+        },
+        {
+          "name": "cs",
+          "shape": [
+            2,
+            64
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "mask",
+          "shape": [
+            1,
+            2048
+          ],
+          "dtype": "FLOAT",
+          "bytes": 8192
+        },
+        {
+          "name": "n1",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "n2",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "qn",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "kn",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "qw",
+          "shape": [
+            2048,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 4194304
+        },
+        {
+          "name": "kw",
+          "shape": [
+            256,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 524288
+        },
+        {
+          "name": "vw",
+          "shape": [
+            256,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 524288
+        },
+        {
+          "name": "ow",
+          "shape": [
+            4096,
+            512
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 4194304
+        },
+        {
+          "name": "router",
+          "shape": [
+            128,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 262144
+        },
+        {
+          "name": "shared_score",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "sg",
+          "shape": [
+            768,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1572864
+        },
+        {
+          "name": "su",
+          "shape": [
+            768,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1572864
+        },
+        {
+          "name": "sd",
+          "shape": [
+            4096,
+            192
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1572864
+        },
+        {
+          "name": "gu",
+          "shape": [
+            128,
+            768,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 201326592
+        },
+        {
+          "name": "down",
+          "shape": [
+            128,
+            4096,
+            96
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 100663296
+        }
+      ],
+      "outputs": [
+        {
+          "name": "result",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "nk",
+          "shape": [
+            2,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1024
+        },
+        {
+          "name": "nv",
+          "shape": [
+            2,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1024
+        },
+        {
+          "name": "indices",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "INT32",
+          "bytes": 24
+        },
+        {
+          "name": "weights",
+          "shape": [
+            1,
+            6
+          ],
+          "dtype": "FLOAT",
+          "bytes": 24
+        },
+        {
+          "name": "logits",
+          "shape": [
+            1,
+            128
+          ],
+          "dtype": "FLOAT",
+          "bytes": 512
+        },
+        {
+          "name": "coefficient",
+          "shape": [
+            1,
+            1
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4
+        }
+      ]
+    },
+    "head": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "norm",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "head",
+          "shape": [
+            3072,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 6291456
+        }
+      ],
+      "outputs": [
+        {
+          "name": "hidden",
+          "shape": [
+            1,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 4096
+        },
+        {
+          "name": "scores",
+          "shape": [
+            1,
+            3072
+          ],
+          "dtype": "FLOAT",
+          "bytes": 12288
+        }
+      ]
+    }
+  },
+  "cases": {
+    "short": [
+      512,
+      27,
+      30
+    ],
+    "voice": [
+      512,
+      419,
+      82
+    ],
+    "joint": [
+      2048,
+      1796,
+      31
+    ]
+  },
+  "weight_bytes": 6334717952
+}

@@ -1,0 +1,778 @@
+{
+  "version": 1,
+  "cores": 4,
+  "history": 54,
+  "graphs": {
+    "attn": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            8,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 32768
+        },
+        {
+          "name": "w",
+          "shape": [
+            1024,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 2097152
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            8,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 32768
+        }
+      ],
+      "sha256": "6c521f37c21d1385840a95f0f684475e68d532e808a570e3370a4ef1334c35fb"
+    },
+    "expand": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            8,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 32768
+        },
+        {
+          "name": "w",
+          "shape": [
+            3072,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 6291456
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            8,
+            3072
+          ],
+          "dtype": "FLOAT",
+          "bytes": 98304
+        }
+      ],
+      "sha256": "fcfc9b998769d9acc520ccfdb68b067277feb505f1d514e4943eeddba4bfb1b6"
+    },
+    "shrink": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            8,
+            3072
+          ],
+          "dtype": "FLOAT",
+          "bytes": 98304
+        },
+        {
+          "name": "w",
+          "shape": [
+            1024,
+            3072
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 6291456
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            8,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 32768
+        }
+      ],
+      "sha256": "be96ab5fb44ab20bc53c5ec5a9095dea253c88ed11384b7c9d97853f219633cc"
+    },
+    "subpixel": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            16,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 65536
+        },
+        {
+          "name": "w",
+          "shape": [
+            2048,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 4194304
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            16,
+            2048
+          ],
+          "dtype": "FLOAT",
+          "bytes": 131072
+        }
+      ],
+      "sha256": "6631a033340184d944dd5ad57d9a4c23302f18db9d8ef82b7c82d9cef7a03b22"
+    },
+    "up": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            32,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 131072
+        },
+        {
+          "name": "w",
+          "shape": [
+            4096,
+            1024
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 8388608
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            32,
+            4096
+          ],
+          "dtype": "FLOAT",
+          "bytes": 524288
+        }
+      ],
+      "sha256": "3a89a573fa0b41994858e7b03dc3727e3e4d5ec5a15fa427ddb5eaf028b75a2d"
+    },
+    "down": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            32,
+            4096
+          ],
+          "dtype": "FLOAT",
+          "bytes": 524288
+        },
+        {
+          "name": "w",
+          "shape": [
+            1024,
+            4096
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 8388608
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            32,
+            1024
+          ],
+          "dtype": "FLOAT",
+          "bytes": 131072
+        }
+      ],
+      "sha256": "ae08db97a44cc06820f9f0eb45f3985c13bb322d70f77b8879b2ab807804c627"
+    },
+    "stem": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            32,
+            7168
+          ],
+          "dtype": "FLOAT",
+          "bytes": 917504
+        },
+        {
+          "name": "w",
+          "shape": [
+            1536,
+            7168
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 22020096
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            32,
+            1536
+          ],
+          "dtype": "FLOAT",
+          "bytes": 196608
+        }
+      ],
+      "sha256": "69d74b394d8e58897bd234926eeb2dfe93c2bdca603df5934e5a518b7cc1d453"
+    },
+    "up8": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            32,
+            3072
+          ],
+          "dtype": "FLOAT",
+          "bytes": 393216
+        },
+        {
+          "name": "w",
+          "shape": [
+            6144,
+            3072
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 37748736
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            32,
+            6144
+          ],
+          "dtype": "FLOAT",
+          "bytes": 786432
+        }
+      ],
+      "sha256": "3e30dc5fcaf6a69931e3fd6e05de2cfa182ce80dd0082cf3a904ae35a960d564"
+    },
+    "up5": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            256,
+            1536
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1572864
+        },
+        {
+          "name": "w",
+          "shape": [
+            1920,
+            1536
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 5898240
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            256,
+            1920
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1966080
+        }
+      ],
+      "sha256": "b09f152f58f626bf2738bf3a57fc199d702bae1755a360fb31cd19e6c6f3d63f"
+    },
+    "up4": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            640,
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1966080
+        },
+        {
+          "name": "w",
+          "shape": [
+            768,
+            768
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1179648
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            640,
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1966080
+        }
+      ],
+      "sha256": "31deaa32e21dc4ee8c4bb9029e2620d6863ee6890f16d4ab32a7c3bcfa5ca77f"
+    },
+    "up3": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            1280,
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1966080
+        },
+        {
+          "name": "w",
+          "shape": [
+            288,
+            384
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 221184
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            1280,
+            288
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1474560
+        }
+      ],
+      "sha256": "13b49563f6467b35a3674388f7d15e60fc813a7776b8b8456c0e52bfe06e8758"
+    },
+    "res1": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            310,
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 952320
+        },
+        {
+          "name": "idx",
+          "shape": [
+            448
+          ],
+          "dtype": "INT32",
+          "bytes": 1792
+        },
+        {
+          "name": "alpha",
+          "shape": [
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 3072
+        },
+        {
+          "name": "inverse",
+          "shape": [
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 3072
+        },
+        {
+          "name": "w1",
+          "shape": [
+            768,
+            5376
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 8257536
+        },
+        {
+          "name": "b1",
+          "shape": [
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 3072
+        },
+        {
+          "name": "alpha2",
+          "shape": [
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 3072
+        },
+        {
+          "name": "inverse2",
+          "shape": [
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 3072
+        },
+        {
+          "name": "w2",
+          "shape": [
+            768,
+            768
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 1179648
+        },
+        {
+          "name": "b2",
+          "shape": [
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 3072
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            256,
+            768
+          ],
+          "dtype": "FLOAT",
+          "bytes": 786432
+        }
+      ],
+      "sha256": "460d5cb5e955d537e0e6b21f05d766781d696fee29311ff365c49d7e247cab71"
+    },
+    "res2": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            694,
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1065984
+        },
+        {
+          "name": "idx",
+          "shape": [
+            1120
+          ],
+          "dtype": "INT32",
+          "bytes": 4480
+        },
+        {
+          "name": "alpha",
+          "shape": [
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1536
+        },
+        {
+          "name": "inverse",
+          "shape": [
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1536
+        },
+        {
+          "name": "w1",
+          "shape": [
+            384,
+            2688
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 2064384
+        },
+        {
+          "name": "b1",
+          "shape": [
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1536
+        },
+        {
+          "name": "alpha2",
+          "shape": [
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1536
+        },
+        {
+          "name": "inverse2",
+          "shape": [
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1536
+        },
+        {
+          "name": "w2",
+          "shape": [
+            384,
+            384
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 294912
+        },
+        {
+          "name": "b2",
+          "shape": [
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1536
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            640,
+            384
+          ],
+          "dtype": "FLOAT",
+          "bytes": 983040
+        }
+      ],
+      "sha256": "75eaa908b4f2bea34ba9fb69ff458e87b6e79083911930efe1f487c32c29a291"
+    },
+    "res3": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            1334,
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1024512
+        },
+        {
+          "name": "idx",
+          "shape": [
+            2240
+          ],
+          "dtype": "INT32",
+          "bytes": 8960
+        },
+        {
+          "name": "alpha",
+          "shape": [
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 768
+        },
+        {
+          "name": "inverse",
+          "shape": [
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 768
+        },
+        {
+          "name": "w1",
+          "shape": [
+            192,
+            1344
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 516096
+        },
+        {
+          "name": "b1",
+          "shape": [
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 768
+        },
+        {
+          "name": "alpha2",
+          "shape": [
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 768
+        },
+        {
+          "name": "inverse2",
+          "shape": [
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 768
+        },
+        {
+          "name": "w2",
+          "shape": [
+            192,
+            192
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 73728
+        },
+        {
+          "name": "b2",
+          "shape": [
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 768
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            1280,
+            192
+          ],
+          "dtype": "FLOAT",
+          "bytes": 983040
+        }
+      ],
+      "sha256": "c034e320e32528a35981eb03e31db130c42082a091bee284872508457a1e9eba"
+    },
+    "res4": {
+      "inputs": [
+        {
+          "name": "x",
+          "shape": [
+            2614,
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 1003776
+        },
+        {
+          "name": "idx",
+          "shape": [
+            4480
+          ],
+          "dtype": "INT32",
+          "bytes": 17920
+        },
+        {
+          "name": "alpha",
+          "shape": [
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 384
+        },
+        {
+          "name": "inverse",
+          "shape": [
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 384
+        },
+        {
+          "name": "w1",
+          "shape": [
+            96,
+            672
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 129024
+        },
+        {
+          "name": "b1",
+          "shape": [
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 384
+        },
+        {
+          "name": "alpha2",
+          "shape": [
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 384
+        },
+        {
+          "name": "inverse2",
+          "shape": [
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 384
+        },
+        {
+          "name": "w2",
+          "shape": [
+            96,
+            96
+          ],
+          "dtype": "BFLOAT16",
+          "bytes": 18432
+        },
+        {
+          "name": "b2",
+          "shape": [
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 384
+        }
+      ],
+      "outputs": [
+        {
+          "name": "out",
+          "shape": [
+            2560,
+            96
+          ],
+          "dtype": "FLOAT",
+          "bytes": 983040
+        }
+      ],
+      "sha256": "b89c8f6ea52b30ab0c39f93ecab1fefe95a410598eaa52b58b28e86149d76796"
+    }
+  },
+  "source_sha256": "9000b2a78cf091961672bba0dce02bcd8caf6a59c4cafae230f5a2e3f9d999c4"
+}
