@@ -61,34 +61,35 @@ from .attention_prefill_opt import (
 
 
 def _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core: int, barrier_zero_bf16):
-    """Project DDR tmp_q [rows, 32768] -> SHARED_OCM latent [rows, 8192] strictly after SHARED_OCM barrier."""
+    """Project DDR tmp_q [rows, 32768] -> SHARED_OCM latent [rows, 8192] with 4x tmp_q DDR reuse (bit-exact)."""
     rows = tmp_q.shape[0]
     group_in = woa.shape[1]  # 4096 (logical elements for both MXFP8 and MXFP4!)
     n_groups = tmp_q.shape[1] // group_in  # 8 (replicated 64h) or 2 (TP=4 16h)
     low_rank = woa.shape[0] // n_groups  # 1024
     own_cols = token_slice(core, 4, woa.shape[0])
     ic_step = 512
+    grp = scale_group_of(soa)
+    s2 = scale2_of(soa)
     first_tile = True
     for group in range(own_cols.start // low_rank, (own_cols.stop + low_rank - 1) // low_rank):
         g_cols = slice(max(own_cols.start, group * low_rank), min(own_cols.stop, (group + 1) * low_rank))
         q_off = group * group_in
-        for oc_l in range(g_cols.start, g_cols.stop, 256):
-            oc_r = min(oc_l + 256, g_cols.stop)
-            acc = ax.dsl.create_tensor((rows, oc_r - oc_l), ax.fp32)
-            for k in range(0, group_in, ic_step):
-                xk = ax.dsl.load(tmp_q[:, q_off + k : q_off + k + ic_step])
-                if first_tile:
-                    xk = ax.dsl.add(xk, barrier_zero_bf16, output_dtype=ax.bf16)
-                    first_tile = False
+        oc_slices = [(oc_l, min(oc_l + 256, g_cols.stop)) for oc_l in range(g_cols.start, g_cols.stop, 256)]
+        accs = [ax.dsl.create_tensor((rows, oc_r - oc_l), ax.fp32) for (oc_l, oc_r) in oc_slices]
+        for k in range(0, group_in, ic_step):
+            xk = ax.dsl.load(tmp_q[:, q_off + k : q_off + k + ic_step])
+            if first_tile:
+                xk = ax.dsl.add(xk, barrier_zero_bf16, output_dtype=ax.bf16)
+                first_tile = False
+            for idx, (oc_l, oc_r) in enumerate(oc_slices):
                 wk = ax.dsl.load(woa[oc_l:oc_r, k : k + ic_step])
-                grp = scale_group_of(soa)
-                s2 = scale2_of(soa)
                 sk = ax.dsl.load(soa[oc_l:oc_r, k // grp : (k + ic_step) // grp])
-                mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=acc)
+                mm_kw = dict(transposed=True, w_scale=sk, output_dtype=ax.fp32, output_add_assign=k > 0, r=accs[idx])
                 if s2 is not None:
                     mm_kw["w_scale2"] = s2
                 ax.dsl.matmul(xk, wk, **mm_kw)
-            ax.dsl.cast(acc, dtype=ax.bf16, r=latent[:, oc_l:oc_r])
+        for idx, (oc_l, oc_r) in enumerate(oc_slices):
+            ax.dsl.cast(accs[idx], dtype=ax.bf16, r=latent[:, oc_l:oc_r])
 
 def _batched_select_positions_single_tile(
     iq_blk,       # [m_q, ih, idim] BF16
@@ -336,6 +337,16 @@ def attention_prefill_v2_opt(
     opt_preselected=False,
     opt_ocm_decode_main=True,
     opt_skip_main_append=False,
+    opt_bf16_ctx=False,
+    m_hc=None,
+    m_base=None,
+    m_gain=None,
+    m_norm=None,
+    mid_x_out=None,
+    ffn_residual_out=None,
+    ffn_next_pre=None,
+    ffn_post=None,
+    ffn_comb=None,
 ):
     """Wave-4 Stage-2 non-SWA Prefill Attention (T=128/256): 8x-batched Indexer + ax.dsl.range row loop."""
     rows, _, hidden = residual.shape
@@ -403,14 +414,14 @@ def attention_prefill_v2_opt(
         ax.dsl.index_select(swa, d_swa_last, dim=0),
         ax.dsl.index_select(swa_scale, d_swa_last, dim=0),
     )[:, :16]
-    if mode in ("full", "publish") and core == 0:
+    if mode in ("full", "publish") and not opt_skip_main_append and core == 0:
         d_main_last = value(main_write_dest[main_write_dest.shape[0] - 1 : main_write_dest.shape[0]])
         m_probe = native_rows(
             ax.dsl.index_select(main, d_main_last, dim=0),
             ax.dsl.index_select(main_scale, d_main_last, dim=0),
             16,
         )[:, :16]
-        i_probe = decode_fp4(
+        i_probe = native_rows(
             ax.dsl.index_select(index, d_main_last, dim=0),
             ax.dsl.index_select(index_scale, d_main_last, dim=0),
             32,
@@ -548,7 +559,7 @@ def attention_prefill_v2_opt(
     swa_keys, valid_hist = _decode_contiguous_swa_window(pos_start, swa_base_0, loc_rows, swa, swa_scale, dim)
 
     head_sink = value(sink)
-    fp32_sink = head_sink.dtype == ax.fp32
+    fp32_sink = (head_sink.dtype == ax.fp32) and (not opt_bf16_ctx)
     head_sink_bf16 = ax.dsl.cast(head_sink, dtype=ax.bf16) if not fp32_sink else head_sink
 
     _proj(normalized_q, wqb, sqb, tmp_q, "q")
@@ -664,4 +675,28 @@ def attention_prefill_v2_opt(
     _project_woa_from_ddr_synced(tmp_q, woa, soa, latent, core, bar2_z)
     publish(latent)
     _proj(latent, wob, sob, partial, "wo_b")
+    if mid_x_out is not None:
+        publish(partial)
+        # SSA-enforced SHARED_OCM Barrier 3: guarantees all 4 cores finish writing partial DDR columns
+        # before any core reads partial[owner] rows in fused FFN begin_branch! (latent is dead -> <= 5.0 MiB SHOCM)
+        own_wob_cols = token_slice(core, 4, hidden)
+        bar3 = ax.dsl.create_tensor((4, 16), ax.bf16, ax.MemoryType.SHARED_OCM)
+        ax.dsl.load(partial[rows - 1 : rows, own_wob_cols.stop - 16 : own_wob_cols.stop], r=bar3[core : core + 1])
+        publish(bar3)
+        bar3_i32 = ax.dsl.cast(ax.dsl.cast(bar3, dtype=ax.fp32).reshape(1, 64), dtype=ax.int32)
+        bar3_z = ax.dsl.cast(
+            ax.dsl.mul(ax.dsl.sum(bar3_i32, dim=-1, output_dtype=ax.int32), scalar(0, ax.int32), output_dtype=ax.int32),
+            dtype=ax.bf16,
+        )
+        p_ocm = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+        ax.dsl.add(ax.dsl.load(partial[owner]), bar3_z, output_dtype=ax.bf16, r=p_ocm[owner])
+        ffn_x = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+        begin_branch(
+            residual_out, next_pre, m_hc, None, m_base, m_gain, m_norm,
+            ffn_x, ffn_next_pre, ffn_post, ffn_comb,
+            previous=(p_ocm, post, comb, ffn_residual_out),
+        )
+        publish(ffn_x)
+        ax.dsl.store(ffn_x[owner], r=mid_x_out[owner])
+        return mid_x_out, ffn_next_pre, ffn_post, ffn_comb, ffn_residual_out
     return partial, next_pre, post, comb, residual_out
