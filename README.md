@@ -17,6 +17,7 @@ at load and runs a kernel directory through the model adapter its `manifest.json
 | [models/qwen3_omni_30b_a3b](models/qwen3_omni_30b_a3b/README.md) | Qwen3-Omni-30B-A3B-Instruct (4K Thinker, audio and vision, text and speech output) | `qwen3_omni_moe` |
 | `models/qwen3_asr` | Qwen3-ASR-0.6B / 1.7B (text model + audio encoder) | `qwen3`, `qwen3_asr` |
 | `models/qwen3_tts` | Qwen3-TTS-0.6B / 1.7B (talker, code predictor, codec decoder) | `qwen3`, `qwen3_tts` |
+| [models/unlimited_svg](models/unlimited_svg/README.md) | Unlimited-SVG (DeepSeek-V2 MoE 3B-A0.57B in BF16 / NVFP8 / MXFP8 / NVFP4 + DeepEncoder 2048x2048 10-kernel ViT) | `unlimited_svg` |
 | `models/minimax_h3` | MiniMax-H3 single-stage 4-step Turbo LoRA Dense DiT Attn, TE/ViT, Audio/Sol VAE & AIR builders | `sglang_axera` |
 | `models/minimax_h3_lowmem` | MiniMax-H3 low-memory staging & Ping-Pong layer (Dual CMM Arena, Form-B streamer, lazy VAEs; pairs with `minimax_h3` / `minimax_h3_sol`) | `sglang_axera` |
 | `models/minimax_h3_sol` | MiniMax-H3 two-stage Sol-H3-Spark cascade (Upscaler/Adapter, LTX-2.5 22B Sol/VSA, THWC Conv3D VAE) | `sglang_axera` |
