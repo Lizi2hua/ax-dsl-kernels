@@ -1,0 +1,20 @@
+--- a/omni_prefill.py
++++ b/omni_prefill.py
+@@ -77 +77 @@
+-    assert rows in (256, 1024, 1536, 4096) and x.shape == output.shape and len(layouts) == 1
++    assert rows == 4096 and x.shape == output.shape and len(layouts) == 1
+@@ -140,13 +140 @@
+-    # All groups update the residual and KV. Only the final requested group publishes logits.
+-    # The same scalar controls the loop on every core, including the head barriers.
+-    head_stop = ax.dsl.load(head_run)
+-    head_index = ax.dsl.zeros((1,), ax.int32)
+-    head_state = ax.dsl.zeros((1,), ax.int32)
+-    head_zero = ax.dsl.zeros((1,), ax.int32)
+-    head_one = ax.dsl.full((1,), ax.int32, 1)
+-
+-    def head_step(_, state):
+-        head_body()
+-        return (state,)
+-
+-    ax.dsl.range(head_index, head_zero, head_stop, head_one, head_step, head_state, unroll_factor=1)
++    head_body()

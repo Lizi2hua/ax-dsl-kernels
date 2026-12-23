@@ -1,0 +1,43 @@
+--- a/ax_kernels/attention/flash_attn.py
++++ b/ax_kernels/attention/flash_attn.py
+@@ -1550 +1550 @@
+-        # loads would keep selecting block zero. Retain FP32 NMC and IC tiles.
++        # loads would keep selecting block zero. Merge private FP32 IC tiles in order.
+@@ -1571,5 +1570,0 @@
+-        if split_ic:
+-            zero = ax.dsl.zeros((1,), ax.fp32)
+-            for output_slice in output_tiles:
+-                tile = projected[:, output_slice]
+-                ax.dsl.expand(zero, shape=tile.shape, r=tile)
+@@ -1606 +1601,2 @@
+-                ax.dsl.matmul(
++                tile = projected[:, output_slice]
++                partial = ax.dsl.matmul(
+@@ -1613,2 +1609 @@
+-                    output_add_assign=split_ic,
+-                    r=projected[:, output_slice],
++                    r=tile if input_slice.start == 0 else None,
+@@ -1615,0 +1611,2 @@
++                if input_slice.start != 0:
++                    ax.dsl.add(tile, partial, output_dtype=ax.fp32, r=tile)
+--- a/ax_kernels/moe/m_qwen3.py
++++ b/ax_kernels/moe/m_qwen3.py
+@@ -338,3 +338,4 @@
+-    # C128/core covers I512 in one wave on four cores. A divisor tile keeps
+-    # every wave rectangular for other intermediate sizes as well.
+-    channel_tile = gcd(128, intermediate // core_num)
++    # Omni uses 768 channels across four cores. One 192-channel shard
++    # avoids a cross-wave FP32 accumulation in the nested Range.
++    assert intermediate == 768 and core_num == 4 and hidden_dim == 2048
++    channel_tile = intermediate // core_num
+@@ -445,0 +447 @@
++                    ic_accumulation="teng",
+@@ -447 +449 @@
+-                    ic_tile_size=min(512, hidden_dim),
++                    ic_tile_size=hidden_dim,
+@@ -500 +502 @@
+-                    output_add_assign=True,
++                    output_add_assign=False,
+@@ -1207 +1209 @@
+-        projected = linear(x, weight, None, "decode_router", ic_tile_size=min(512, x.shape[-1]), output_dtype=ax.fp32)
++        projected = linear(x, weight, None, "decode_router", ic_tile_size=x.shape[-1], output_dtype=ax.fp32)

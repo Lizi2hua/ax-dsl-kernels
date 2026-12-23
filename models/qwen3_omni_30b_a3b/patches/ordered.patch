@@ -1,0 +1,49 @@
+--- a/ax_kernels/attention/flash_attn.py
++++ b/ax_kernels/attention/flash_attn.py
+@@ -420,0 +421,2 @@
++        assert len(weight_tiles) == 2
++        partials = []
+@@ -430,6 +432,2 @@
+-            # matmul: activation[:, channels] activation[:, channels].shape/activation[:,
+-            # channels].dtype, weight_tile weight_tile.shape/weight_tile.dtype, scale scale_tile[:,
+-            # channels.start // scale_group:(channels.stop + scale_group - 1) //
+-            # scale_group].shape/scale.dtype, weight_scale2_local
+-            # weight_scale2.shape/weight_scale2.dtype -> result.shape/result.dtype.
+-            ax.dsl.matmul(
++            # BF16[M,1024] @ NVFP4[OC,1024]^T -> private FP32[M,OC].
++            partials.append(ax.dsl.matmul(
+@@ -441,4 +439,4 @@
+-                output_dtype=ax.bf16,
+-                output_add_assign=channels.start != 0,
+-                r=result,
+-            )
++                output_dtype=ax.fp32,
++            ))
++        # Merge two FP32[M,OC] tiles once, without concurrent BF16 updates.
++        ax.dsl.add(partials[0], partials[1], output_dtype=ax.bf16, r=result)
+--- a/ax_kernels/moe/m_qwen3.py
++++ b/ax_kernels/moe/m_qwen3.py
+@@ -612 +611,0 @@
+-    zero_bf16 = ax.dsl.zeros((1,), ax.bf16)
+@@ -655,2 +653,0 @@
+-        # One MatMul lets native IC jobs share an atomic NMC destination.
+-        projected = ax.dsl.expand(zero_bf16, shape=(row_tile, 2 * channels))
+@@ -658,2 +655,2 @@
+-        # gate_scale [2C,H/B]/E4M3-or-E8M0, unit_scale [1]/FP32 -> [R,2C]/BF16 NMC.
+-        ax.dsl.matmul(
++        # gate_scale [2C,H/B]/E4M3-or-E8M0, unit_scale [1]/FP32 -> [R,2C]/BF16.
++        projected = ax.dsl.matmul(
+@@ -666,2 +662,0 @@
+-            output_add_assign=True,
+-            r=projected,
+@@ -845,6 +840 @@
+-    """Accumulate independent native IC partitions through one FP32 NMC call."""
+-    result = ax.dsl.create_tensor((*x.shape[:-1], weight.shape[0]), ax.fp32, name="prefill_router_accumulator")
+-    ax.dsl.expand(ax.dsl.zeros((1,), ax.fp32), shape=result.shape, r=result)
+-    # Keep all rows in each IC shard to amortize CONV startup. Native NMC
+-    # combines the independent shards without an explicit TENG reduction.
+-    # matmul: x [R,H]/BF16, weight [E_c,H]/BF16 -> result [R,E_c]/FP32 NMC.
++    # matmul: x [R,H]/BF16, weight [E_c,H]/BF16 -> result [R,E_c]/FP32.
+@@ -856,2 +845,0 @@
+-        output_add_assign=True,
+-        r=result,

@@ -1,0 +1,24 @@
+--- a/ax_kernels/moe/m_qwen3.py
++++ b/ax_kernels/moe/m_qwen3.py
+@@ -656,8 +656,13 @@
+-        projected = ax.dsl.matmul(
+-            shared_input,
+-            gate_weight,
+-            w_scale=gate_scale,
+-            w_scale2=unit_scale,
+-            transposed=True,
+-            output_dtype=ax.bf16,
+-        )
++        # Diagnostic specialization, split rows without changing the K reduction.
++        projected = ax.dsl.create_tensor((row_tile, 2 * channels), ax.bf16)
++        for m in range(0, row_tile, 64):
++            m_stop = min(m + 64, row_tile)
++            ax.dsl.matmul(
++                shared_input[m:m_stop],
++                gate_weight,
++                w_scale=gate_scale,
++                w_scale2=unit_scale,
++                transposed=True,
++                output_dtype=ax.bf16,
++                r=projected[m:m_stop],
++            )
