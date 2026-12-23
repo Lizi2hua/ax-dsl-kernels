@@ -505,6 +505,15 @@ def attention_prefill_swa256_opt(
     opt_prefetch_proj=True,
     opt_proj_slab=256,
     opt_preselected=False,
+    m_hc=None,
+    m_base=None,
+    m_gain=None,
+    m_norm=None,
+    mid_x_out=None,
+    ffn_residual_out=None,
+    ffn_next_pre=None,
+    ffn_post=None,
+    ffn_comb=None,
 ):
     """4-core T=256 SWA Prefill Attention with streaming 0.5 MiB latent_g (Peak SHARED_OCM <= 3.1 MiB)."""
     rows, _, hidden = residual.shape
@@ -615,5 +624,18 @@ def attention_prefill_swa256_opt(
             r=partial_acc,
         )
 
+    if mid_x_out is not None:
+        partial_ocm = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+        ax.dsl.cast(partial_acc, dtype=ax.bf16, r=partial_ocm[:, out_cols])
+        publish(partial_ocm)
+        ffn_x = ax.dsl.create_tensor((rows, hidden), ax.bf16, ax.MemoryType.SHARED_OCM)
+        begin_branch(
+            residual_out, next_pre, m_hc, None, m_base, m_gain, m_norm,
+            ffn_x, ffn_next_pre, ffn_post, ffn_comb,
+            previous=(partial_ocm, post, comb, ffn_residual_out),
+        )
+        publish(ffn_x)
+        ax.dsl.store(ffn_x[owner], r=mid_x_out[owner])
+        return mid_x_out, ffn_next_pre, ffn_post, ffn_comb, ffn_residual_out
     ax.dsl.store(ax.dsl.cast(partial_acc, dtype=ax.bf16), r=partial[:, out_cols])
     return partial, next_pre, post, comb, residual_out

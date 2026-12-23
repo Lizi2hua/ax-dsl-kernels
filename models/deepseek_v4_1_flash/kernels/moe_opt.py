@@ -625,6 +625,95 @@ def _routed_cross_expert_tp4(
     ax.dsl.cast(acc_fp32, dtype=ax.bf16, r=accumulator[:rows])
     return accumulator
 
+
+def _routed_pipelined_verify_t1_l1(
+    x,
+    ids,
+    probs,
+    gate_weights,
+    down_weights,
+    accumulator,
+    rank,
+    *,
+    finish=None,
+    finish_outputs=(),
+    opt_merge_down_spans: bool = True,
+):
+    """Zero-padding T=1 EP4 verify fast path (lanes=1: no _direct_lane_route, no index_add)."""
+    rows, hidden = x.shape
+    assert rows == 1
+    experts, _, gate_up_width, _ = gate_weights[0].shape
+    intermediate = gate_up_width // 2
+    core = ax.program_id(0)
+    inner = token_slice(core, 4, intermediate)
+    outputs = token_slice(core, 4, hidden)
+    gate_columns = slice(2 * inner.start, 2 * inner.stop)
+
+    one = scalar(1, ax.int32)
+    _fe = 0 if experts in (128, 384) else ((rank // 2) * 192 if experts == 192 else rank * experts)
+    slot_map = expert_slot_map(ids, experts, first_expert=_fe)
+    activity = ax.dsl.sum(slot_map[:, :1], dim=1, output_dtype=ax.int32)
+    expert_ids, active_count = _compact_active_indices(activity, max_k=min(experts, probs.shape[1]))
+    down_head = outputs if opt_merge_down_spans else slice(outputs.start, min(outputs.start + 768, outputs.stop))
+    probs_1d = probs.reshape(probs.shape[1])
+
+    def prepare_expert(index):
+        expert = ax.dsl.index_select(expert_ids, index, dim=0)
+        gate = load_panel(gate_weights, expert, gate_columns, block=0)
+        return expert, *gate
+
+    def compute_verify(prob, expert_id, out, panel, next_index):
+        width = inner.stop - inner.start
+        gate_up = ax.dsl.create_tensor((1, 2 * width), ax.bf16)
+        next_slice_first = verify_projection_pipelined(
+            x[:1], expert_id, gate_weights, gate_columns, gate_up,
+            first=panel[:2],
+            prefetch_next=lambda: load_panel(down_weights, expert_id, down_head, block=0),
+        )
+        mid = ax.dsl.create_tensor((1, intermediate), ax.bf16, ax.MemoryType.SHARED_OCM)
+        activated(gate_up[:, :width], gate_up[:, width:], prob, r=mid[:, inner])
+        publish(mid)
+        joined = ax.dsl.create_tensor((1, intermediate), ax.bf16)
+        ax.dsl.move(mid, r=joined)
+        down = ax.dsl.create_tensor((1, outputs.stop - outputs.start), ax.bf16)
+        prefetch_cb = (lambda: prepare_expert(next_index)) if next_index is not None else None
+        res_next = verify_projection_pipelined(
+            joined, expert_id, down_weights, outputs, down,
+            first=next_slice_first, prefetch_next=prefetch_cb,
+        )
+        following = res_next if res_next is not None else ()
+        ax.dsl.add(out[:1], down, output_dtype=ax.bf16, r=out[:1])
+        publish(mid)
+        return following
+
+    def expert_body(index, out, *current):
+        next_index = index + one if index is not None else None
+        expert, *panel = current
+        if next_index is None and finish is not None:
+            finish()
+        lookup = ax.dsl.index_select(slot_map, expert, dim=0)[:, :1].reshape(1)
+        slot_idx = ax.dsl.sub(ax.dsl.cast(lookup, dtype=ax.int32), one, output_dtype=ax.int32)
+        prob = ax.dsl.index_select(probs_1d, slot_idx, dim=0).reshape(1, 1)
+        following = compute_verify(prob, expert, out, panel, next_index)
+        return out, *following
+
+    def nonempty(n, out):
+        zero = scalar(0, ax.int32)
+        last = ax.dsl.sub(n, one, output_dtype=ax.int32)
+        first = prepare_expert(zero)
+        out, *panel = ax.dsl.range(scalar(0, ax.int32), zero, last, one, expert_body, out, *first)
+        (out,) = expert_body(None, out, *panel)
+        return n, out, *finish_outputs
+
+    def empty(n, out):
+        if finish is not None:
+            finish()
+        return n, out, *finish_outputs
+
+    _, total, *_ = ax.dsl.if_op(active_count, None, nonempty, empty, active_count, accumulator)
+    return total
+
+
 def _routed_pipelined_verify(
     x,
     ids,
@@ -1387,6 +1476,12 @@ def moe_opt(
         total = _routed_cross_expert_tp4(
             x, ids, probs, gate_weights, down_weights, accumulator,
             finish=finish, finish_outputs=finish_outputs,
+        )
+    elif verify and rows == 1 and expert_gate_up.shape[0] == 96 and expert_gate_up.shape[2] == 4608:
+        total = _routed_pipelined_verify_t1_l1(
+            x, ids, probs, gate_weights, down_weights, accumulator, effective_rank,
+            finish=finish, finish_outputs=finish_outputs,
+            opt_merge_down_spans=use_merge_down,
         )
     elif opt_k_prefetch_routed and verify and rows <= 8:
         total = _routed_pipelined_verify(
