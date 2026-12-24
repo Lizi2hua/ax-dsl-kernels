@@ -5,10 +5,10 @@ from pathlib import Path
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "cfg"
 MODEL = "qwen3_omni_moe"
-CONTEXT = 4096
+CONTEXT = 32768
 PAGE = 256
-# Reserve a full prefill after the last context page for partial-page replay.
-PAGES = 2 * CONTEXT // PAGE
+# 128-page (32,768-position) unified BF16 KV pool supporting single-sequence or up to 16 concurrent slots.
+PAGES = CONTEXT // PAGE
 
 
 def check_config(config):

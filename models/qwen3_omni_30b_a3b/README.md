@@ -1,19 +1,22 @@
 # Qwen3-Omni-30B-A3B-Instruct on AX8860
 
-The eight Thinker AXDSL graphs target a single four-core AX8860, a 4,096-position
-context and BF16 KV. The matching llama.cpp change set uses the
-`qwen3_omni_moe` manifest and the `moe_gqa`, `qwen3_asr` and `q3vl30` adapters.
-The Thinker generates text. This directory holds the graph sources, configuration,
-per-profile operator changes, the runtime contract and release digests. The
-model distribution supplies the compiled graphs and both GGUFs. All neural
-network weights are runtime inputs. Compilation only needs shaped tensors.
+The 16 Thinker AXDSL graphs target a single four-core AX8860P / AX8860, a
+128-page (32,768-position) unified BF16 KV pool (`-np 1..16`), online-argmax
+decode (`B=1/4/8/16`), fine-grained Prefill widths (`256..4096`), and
+multi-resolution ViT (`512/1024/1536` patches). The matching llama.cpp change
+set uses the `qwen3_omni_moe` manifest and the `moe_gqa`, `qwen3_asr` and
+`q3vl30` adapters. The Thinker generates text. This directory holds the graph
+sources, configuration, per-profile operator changes, the runtime contract and
+release digests. The model distribution supplies the compiled graphs and both
+GGUFs. All neural network weights are runtime inputs. Compilation only needs
+shaped tensors.
 
-The full distribution contains **34 compiled graphs**. Each source family
+The full distribution contains **42 compiled graphs**. Each source family
 has a separate build and a strict verifier. Start in this directory.
 
 | Source | Target under the model root | Graphs | Use |
 |---|---|---:|---|
-| This directory | `kernels/` | 8 | Thinker, audio and vision for both outputs |
+| This directory | `kernels/` | 16 | Thinker (8 Prefill + 4 Decode), audio and 3-bucket vision |
 | [Speech](speech/README.md) | `speech/m14/`, `speech/cp/` | 3 | Talker and Code Predictor |
 | [Accelerated speech](speech/accelerated/README.md) | `speech/batch/`, `speech/wave/` | 23 | Optional batched Talker and NPU Code2Wav |
 
@@ -27,21 +30,31 @@ weight exporter. The model package supplies all layouts and weights.
 | Role | Workspace | Head rows | Use |
 |---|---|---|---|
 | `prefill_tiny` | 256 × 2048 | 1 | Final-position requests up to 256 rows |
+| `prefill_512` | 512 × 2048 | 1 | Final-position requests up to 512 rows (audio / image prompts) |
 | `prefill_small` | 1024 × 2048 | 1 | Final-position requests up to 1024 rows |
+| `prefill_1280` | 1280 × 2048 | 1 | Final-position requests up to 1280 rows |
 | `prefill_medium` | 1536 × 2048 | 1 | Final-position requests up to 1536 rows |
-| `prefill_last` | 4096 × 2048 | 1 | Longer final-position requests |
+| `prefill_2048` | 2048 × 2048 | 1 | Final-position requests up to 2048 rows (tri-modal prompts) |
+| `prefill_last` | 4096 × 2048 | 1 | Longer final-position requests up to 4096 rows |
 | `prefill` | 4096 × 2048 | 256 | General profile for multiple output positions |
-| `decode` | 1 × 2048 | 1 | All 48 layers in a single step |
+| `decode` | 1 × 2048 | 1 | All 48 layers in one step with OCM online-argmax LM head |
+| `decode.batch4` | 4 × 2048 | 4 | Multi-slot online-argmax batch decode (2..4 active slots, lazy-loaded) |
+| `decode.batch` | 8 × 2048 | 8 | Multi-slot online-argmax batch decode (5..8 active slots, lazy-loaded) |
+| `decode.batch16` | 16 × 2048 | 16 | Multi-slot online-argmax batch decode (9..16 active slots, lazy-loaded) |
 | `audio.enc` | 800 × 128 mel | — | Padded 128 × 2048 output, key and convolution masks |
+| `vit_512` | 512 × 768 patches | — | 128 × 8192 merged features (small images) |
+| `vit_1024` | 1024 × 768 patches | — | 256 × 8192 merged features (medium images) |
 | `vit` | 1536 × 768 patches | — | 384 × 8192 merged features plus 1536 × 1152 hidden states |
 
 Prefill runs one six-layer group eight times. Each call takes the main hidden
 state and three DeepStack planes. The vision tower exposes layers 8, 16 and
-24. The head-row count describes the `head_x` buffer. The primary output keeps
-the full workspace shape. The runtime selects widths after including any
-replayed prefix of a partially used KV page. A 256-row page holds two KV
-planes for four heads of width 128. Each cache binding has 32 pages including
-16 reserved for the padded graph extent. The user context remains 4,096.
+24. The head-row count describes the `head_x` / LM head batch size. The primary
+output keeps the full workspace shape. The runtime selects widths after
+including any replayed prefix of a partially used KV page. A 256-row page holds
+two KV planes for four heads of width 128. Each cache binding has 128 pages
+(32,768 positions) shared across up to 16 concurrent slots under `--kv-unified`.
+All four decode profiles (`B=1/4/8/16`) compute greedy `(head_ids, head_vmax / head_top_vals)`
+online in OCM while still writing `head_logits` for non-greedy fallback.
 
 `manifest.json` specifies the exact order, names, shapes, dtypes and byte counts
 of all bindings. Route changes, tensor reordering or a new graph set require a

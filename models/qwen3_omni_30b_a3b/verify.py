@@ -1,4 +1,4 @@
-"""Check the Text R1 kernel set without starting the AX runtime."""
+"""Check the 16-graph Qwen3-Omni Thinker kernel set without starting the AX runtime."""
 
 import argparse
 import hashlib
@@ -47,7 +47,7 @@ def check_graph(path, role):
 
 def verify(folder, *, release=True):
     if json.loads((folder / "manifest.json").read_text()) != MANIFEST:
-        raise ValueError("manifest does not match Qwen3-Omni Text R1")
+        raise ValueError("manifest does not match Qwen3-Omni Thinker manifest")
     names = {item["file"] for item in MANIFEST["kernels"].values()}
     if {p.name for p in folder.glob("*.axmodel")} != names:
         raise ValueError("missing or extra compiled graphs")
@@ -67,7 +67,7 @@ def verify(folder, *, release=True):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("folder", type=Path, help="directory containing manifest.json and eight AXModels")
+    parser.add_argument("folder", type=Path, help="directory containing manifest.json and 16 Thinker AXModels")
     parser.add_argument(
         "--abi-only", action="store_true", help="check a local rebuild without asserting release bytes"
     )

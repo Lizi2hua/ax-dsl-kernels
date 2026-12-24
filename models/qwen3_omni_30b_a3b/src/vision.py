@@ -1,13 +1,16 @@
-"""Compile the unified ViT with runtime weight inputs."""
+"""Compile the unified ViT with runtime weight inputs (supports 512, 1024, or 1536 patches)."""
+import os
 from pathlib import Path
 
 import torch
 import axnn.dsl as ax
-import q3vl30_vit as V
-from q3vl30_vit_full import ORDER, vit_full
 
 
-def compile_vit(folder):
+def compile_vit(folder, patches=1536):
+    os.environ["VIT_N"] = str(patches)
+    import q3vl30_vit as V
+    from q3vl30_vit_full import ORDER, vit_full
+
     N, H, F, OUT, CORES = V.N, V.H, V.F, V.OUT, V.CORES
     HD, CP, BC, QB, MERGE = V.HD, V.CP, V.BC, V.QB, V.MERGE
     L = V.VC["depth"]

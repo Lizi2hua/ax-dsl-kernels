@@ -74,7 +74,7 @@ def forward_omni_prefill(
 ):
     input_banks = {value.name: value for value in weights.values() if hasattr(value, "name")}
     rows, hidden_dim = x.shape
-    assert rows in (256, 1024, 1536, 4096) and x.shape == output.shape and len(layouts) == 1
+    assert rows > 0 and rows <= 4096 and rows % 256 == 0 and x.shape == output.shape and len(layouts) == 1
     assert deepstack.shape == (3, rows, hidden_dim) and valid_tokens is not None
     core = ax.program_id(0)
     cores = ax.num_programs(0)

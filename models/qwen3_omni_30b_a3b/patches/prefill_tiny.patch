@@ -1,5 +1,5 @@
 --- a/omni_prefill.py
 +++ b/omni_prefill.py
 @@ -77 +77 @@
--    assert rows in (256, 1024, 1536, 4096) and x.shape == output.shape and len(layouts) == 1
+-    assert rows > 0 and rows <= 4096 and rows % 256 == 0 and x.shape == output.shape and len(layouts) == 1
 +    assert rows in (256, 1024, 4096) and x.shape == output.shape and len(layouts) == 1

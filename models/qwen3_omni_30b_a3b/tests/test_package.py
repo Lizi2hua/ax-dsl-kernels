@@ -52,7 +52,7 @@ class TestKernelPackage(unittest.TestCase):
             text=True,
         )
         rows = [line.split() for line in result.stdout.splitlines()]
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 16)
         self.assertEqual({r[0]: r[1] for r in rows}, {k: v["file"] for k, v in MANIFEST["kernels"].items()})
         self.assertFalse(list(self.folder.iterdir()))
 
@@ -60,8 +60,11 @@ class TestKernelPackage(unittest.TestCase):
         profiles = {
             "prefill": (4096, 256),
             "prefill_tiny": (256, 1),
+            "prefill_512": (512, 1),
             "prefill_small": (1024, 1),
+            "prefill_1280": (1280, 1),
             "prefill_medium": (1536, 1),
+            "prefill_2048": (2048, 1),
             "prefill_last": (4096, 1),
             "decode": (1, 1),
         }
@@ -71,11 +74,33 @@ class TestKernelPackage(unittest.TestCase):
                 inputs = {x["name"]: x["shape"] for x in MANIFEST["kernels"][role]["in"]}
                 self.assertEqual(inputs["x"], [rows, 2048])
                 self.assertEqual(inputs["head_x"], [heads, 2048])
-                self.assertEqual(inputs["g0_kv0"], [32, 2, 4, 256, 128])
+                self.assertEqual(inputs["g0_kv0"], [128, 2, 4, 256, 128])
+                self.assertEqual(inputs["indices"], [128])
                 if role != "decode":
                     self.assertEqual(inputs["deepstack"], [3, rows, 2048])
                 else:
-                    self.assertEqual(inputs["g7_kv5"], [32, 2, 4, 256, 128])
+                    self.assertEqual(inputs["g7_kv5"], [128, 2, 4, 256, 128])
+                    self.assertEqual(inputs["head_ids"], [1])
+                    self.assertEqual(inputs["head_vmax"], [1])
+                    self.assertEqual(inputs["head_logits"], [1, 152064])
+        for role, batch in (("decode.batch4", 4), ("decode.batch", 8), ("decode.batch16", 16)):
+            with self.subTest(role=role):
+                self.assertEqual(PROFILES[role][:2], (batch, batch))
+                inputs = {x["name"]: x["shape"] for x in MANIFEST["kernels"][role]["in"]}
+                self.assertEqual(inputs["x"], [batch, 2048])
+                self.assertEqual(inputs["indptr"], [batch + 1])
+                self.assertEqual(inputs["valid_kv_len"], [batch])
+                self.assertEqual(inputs["cache_location"], [batch, 2])
+                self.assertEqual(inputs["head_ids"], [batch])
+                self.assertEqual(inputs["head_top_vals"], [batch])
+                self.assertEqual(inputs["head_logits"], [batch, 152064])
+                self.assertEqual(inputs["g0_kv0"], [128, 2, 4, 256, 128])
+                self.assertEqual(inputs["g7_kv5"], [128, 2, 4, 256, 128])
+        for role, patches in (("vit_512", 512), ("vit_1024", 1024), ("vit", 1536)):
+            with self.subTest(role=role):
+                inputs = {x["name"]: x["shape"] for x in MANIFEST["kernels"][role]["in"]}
+                self.assertEqual(inputs["px"], [patches, 768])
+                self.assertEqual(inputs["cos"], [patches, 36])
 
     def test_mismatched_tower_shapes_are_rejected(self):
         for tower, field, value in [
@@ -152,7 +177,7 @@ class TestKernelPackage(unittest.TestCase):
                     else "b96d311237e24993686815bcaaab86714faaee9bf19569ec205e9bd948d47a75"
                 )
                 pair = (attention, expected)
-            elif role == "decode":
+            elif role.startswith("decode"):
                 pair = (
                     "d599e2f1b4d2da34607abeeb776e9457455d355dc9986d770ebfb7e26b08f171",
                     "098c403f3674015a15491d4769f6004fd5b4e94b00bb1c68eefeb60112eae012",
@@ -166,7 +191,7 @@ class TestKernelPackage(unittest.TestCase):
             self.assertEqual(sha256(dest / "ax_kernels/moe/m_qwen3.py"), pair[1])
 
     @unittest.skipUnless(
-        os.environ.get("OMNI_KERNELS"), "set OMNI_KERNELS to verify the eight shipped graphs"
+        os.environ.get("OMNI_KERNELS"), "set OMNI_KERNELS to verify the 16 shipped Thinker graphs"
     )
     def test_release_graphs(self):
         verify(Path(os.environ["OMNI_KERNELS"]))

@@ -1,4 +1,6 @@
-"""Fixed-size vision projection and normalization for the Text R1 graph."""
+"""Multi-resolution vision projection and normalization for Qwen3-Omni (N in {512, 1024, 1536})."""
+import os
+
 import axnn.dsl as ax
 from ax_kernels.utils.linear import linear
 from config import load_config
@@ -9,7 +11,8 @@ HD = H // NH
 PS, TPS, MERGE = VC["patch_size"], VC["temporal_patch_size"], VC["spatial_merge_size"]
 CP = 3 * PS * PS  # pixels per patch (one temporal frame)
 EPS = 1e-6
-N, BC, QB, CORES, MT = 1536, 128, 512, 4, 128
+N = int(os.environ.get("VIT_N", "1536"))
+BC, QB, CORES, MT = 128, 512, 4, 128
 RC = N // CORES  # rows per core (embed, pre, post, merge)
 NHC = NH // CORES  # heads per core (attention)
 assert N % BC == 0 and N % QB == 0 and RC % MT == 0 and MT % (MERGE * MERGE) == 0 and NH % CORES == 0

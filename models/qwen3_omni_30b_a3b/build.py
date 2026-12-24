@@ -1,4 +1,4 @@
-"""Build the eight Qwen3-Omni Text R1 graphs with runtime weight inputs."""
+"""Build the 16 Qwen3-Omni Thinker (NP=128, multi-bucket decode, multi-res ViT) graphs."""
 
 import argparse
 from importlib import metadata
@@ -21,12 +21,20 @@ WHEELS = {
 PROFILES = {
     "prefill": (4096, 256, ["ordered", "prefill"]),
     "prefill_tiny": (256, 1, ["ordered", "prefill_tiny"]),
+    "prefill_512": (512, 1, ["ordered", "split"]),
     "prefill_small": (1024, 1, ["ordered", "split"]),
+    "prefill_1280": (1280, 1, ["ordered", "split"]),
     "prefill_medium": (1536, 1, ["ordered", "split"]),
+    "prefill_2048": (2048, 1, ["ordered", "split"]),
     "prefill_last": (4096, 1, ["ordered", "split"]),
     "decode": (1, 1, ["decode"]),
+    "decode.batch4": (4, 4, ["decode"]),
+    "decode.batch": (8, 8, ["decode"]),
+    "decode.batch16": (16, 16, ["decode"]),
     "audio.enc": (800, 0, []),
     "vit": (1536, 0, []),
+    "vit_512": (512, 0, []),
+    "vit_1024": (1024, 0, []),
 }
 
 
@@ -55,6 +63,8 @@ def prepare(wheel, dest, role):
                 archive.extract(name, dest)
     if role.startswith("prefill"):
         shutil.copyfile(HERE / "src/omni_prefill.py", dest / "omni_prefill.py")
+    elif role.startswith("decode"):
+        shutil.copyfile(HERE / "src/omni_batch_decode.py", dest / "omni_batch_decode.py")
     for name in PROFILES[role][2]:
         subprocess.run(
             ["patch", "--batch", "--forward", "--fuzz=0", "-p1", "-i", HERE / "patches" / (name + ".patch")],
@@ -69,11 +79,11 @@ def build(wheels, out, roles):
     kernels = out / "kernels"
     kernels.mkdir()
     env = dict(os.environ, DISABLE_BF16_NMC="1", OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
-    for name in ("PYTHONPATH", "PYTHONOPTIMIZE", "VIT_L"):
+    for name in ("PYTHONPATH", "PYTHONOPTIMIZE", "VIT_L", "VIT_N"):
         env.pop(name, None)
     for role in roles:
         rows, heads, _ = PROFILES[role]
-        work = out / "work" / role
+        work = out / "work" / role.replace(".", "_")
         prepare(wheels / AX_KERNELS, work / "overlay", role)
         filename = MANIFEST["kernels"][role]["file"]
         print(f"Building {role} -> {filename}", flush=True)

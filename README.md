@@ -14,7 +14,7 @@ at load and runs a kernel directory through the model adapter its `manifest.json
 | `models/qwen35_2b` | Qwen3.5-2B: whole-model prefill kernel, 12-layer decode group, 16k / 128k / 256k | `qwen35_whole` |
 | `models/qwen35_vit` | the Qwen3.5 vision encoder (27B, 35B-A3B, 9B, 2B), 4 cores | `qwen35_vit` |
 | `models/qwen3_embedding` | Qwen3-Embedding-0.6B | `qwen3` |
-| [models/qwen3_omni_30b_a3b](models/qwen3_omni_30b_a3b/README.md) | Qwen3-Omni-30B-A3B-Instruct (4K Thinker, audio and vision, text and speech output) | `qwen3_omni_moe` |
+| [models/qwen3_omni_30b_a3b](models/qwen3_omni_30b_a3b/README.md) | Qwen3-Omni-30B-A3B-Instruct (32K unified-KV Thinker, `B=1/4/8/16` online-argmax decode, 8 prefill widths, audio & multi-res vision, text and speech output) | `qwen3_omni_moe` |
 | `models/qwen3_asr` | Qwen3-ASR-0.6B / 1.7B (text model + audio encoder) | `qwen3`, `qwen3_asr` |
 | `models/qwen3_tts` | Qwen3-TTS-0.6B / 1.7B (talker, code predictor, codec decoder) | `qwen3`, `qwen3_tts` |
 | [models/unlimited_svg](models/unlimited_svg/README.md) | Unlimited-SVG (DeepSeek-V2 MoE 3B-A0.57B in BF16 / NVFP8 / MXFP8 / NVFP4 + DeepEncoder 2048x2048 10-kernel ViT) | `unlimited_svg` |

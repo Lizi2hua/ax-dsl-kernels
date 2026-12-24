@@ -6,22 +6,26 @@ from pathlib import Path
 
 
 def compile_one(role, rows, heads):
-    from config import load_config
+    from config import PAGES, load_config
 
     load_config()
     folder = Path.cwd()
-    if role == "vit":
+    if role == "vit" or role.startswith("vit_"):
         from vision import compile_vit
 
-        return compile_vit(folder)
+        return compile_vit(folder, patches=rows)
     if role == "audio.enc":
         from audio import compile_audio
 
         return compile_audio(folder)
     if role == "decode":
-        from text import compile_decode
+        from omni_batch_decode import compile_decode1_online
 
-        return compile_decode(folder)
+        return compile_decode1_online(folder, PAGES)
+    if role.startswith("decode.batch"):
+        from omni_batch_decode import compile_batch_decode
+
+        return compile_batch_decode(folder, PAGES, rows, store_logits=True)
     from text import compile_prefill
 
     return compile_prefill(folder, rows, heads)
